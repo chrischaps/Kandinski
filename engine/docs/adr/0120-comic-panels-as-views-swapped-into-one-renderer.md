@@ -48,7 +48,9 @@ renderer and its styles write one value a frame.
    panel's draw the renderer swaps the slot in, swaps in the panel's own config
    (under the quality caps, on the frame's boil), and calls the unchanged
    `encode_to` with the panel's camera. So a style in a panel sees that panel's
-   size, depth, mask and camera and keeps its history per panel. What is
+   size, depth, mask and camera and keeps its history per panel (true only
+   since #1913: until then the styles' own state and frame count were the
+   renderer's, and two panels took turns with one history). What is
    recomputed per camera (shadows, grass, culling) is recomputed per panel, and
    draws, meshes, textures and pipelines are shared. Views are kept by panel
    name for the scene, so cutting back to a layout makes nothing. A size,
@@ -120,4 +122,4 @@ renderer and its styles write one value a frame.
   look, is byte-identical to the frame. That includes the sRGB round trip
   through `textureLoad` (`tests/panels.rs`).
 
-Book: [Comic Panels](../book/src/concepts/comic-panels.md).
+Book: [Comic Panels](https://docs.chaps.dev/flint/concepts/comic-panels.html).

@@ -34,12 +34,19 @@ pub enum FieldHome {
 impl FieldHome {
     /// The table the field is in, as its TOML header says it:
     /// `entities.crate.transform`, `prefabs.props.overrides.barrel.transform`.
+    /// A `component` of `""` is a key of the entity's own table (its
+    /// `parent`): `entities.crate`, `prefabs.props.overrides.barrel`.
     pub fn table(&self, entity_name: &str, component: &str) -> String {
-        match self {
-            FieldHome::Entity => format!("entities.{entity_name}.{component}"),
+        let table = match self {
+            FieldHome::Entity => format!("entities.{entity_name}"),
             FieldHome::PrefabOverride { instance, entity } => {
-                format!("prefabs.{instance}.overrides.{entity}.{component}")
+                format!("prefabs.{instance}.overrides.{entity}")
             }
+        };
+        if component.is_empty() {
+            table
+        } else {
+            format!("{table}.{component}")
         }
     }
 }
@@ -164,6 +171,53 @@ impl SceneDocument {
                 }
             }
         }
+        Ok(FieldHome::PrefabOverride { instance, entity })
+    }
+
+    /// Write an entity's parent (#1360), by the parent's name in the world;
+    /// `None` makes it a root. An entity the file writes gets `parent =` in
+    /// its `[entities.<name>]` (taken away for a root). One a prefab
+    /// instance makes gets it in `[prefabs.<instance>.overrides.<entity>]`,
+    /// which the loader puts over the template's: there a root is written
+    /// `parent = ""`, since leaving the key out would be the template's.
+    pub fn write_entity_parent(
+        &mut self,
+        entity_name: &str,
+        parent: Option<&str>,
+    ) -> Result<FieldHome, String> {
+        fn set(table: &mut dyn toml_edit::TableLike, parent: &str) {
+            let value = toml::Value::String(parent.to_string());
+            match table.get_mut("parent").and_then(|item| item.as_value_mut()) {
+                Some(there) if says_same(there, &value) => {}
+                Some(there) => {
+                    let decor = there.decor().clone();
+                    *there = toml_to_edit_value(&value);
+                    *there.decor_mut() = decor;
+                }
+                None => {
+                    table.insert("parent", toml_edit::Item::Value(toml_to_edit_value(&value)));
+                }
+            }
+        }
+        if self.has_entity(entity_name) {
+            let entity = self
+                .entity_mut(entity_name)
+                .ok_or_else(|| format!("Entity '{entity_name}' is not a table"))?;
+            match parent {
+                Some(p) => set(entity, p),
+                None => {
+                    entity.remove("parent");
+                }
+            }
+            return Ok(FieldHome::Entity);
+        }
+        let (instance, entity) = self.prefab_origin(entity_name)?;
+        let path: Vec<String> = ["prefabs", &instance, "overrides", &entity]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let table = header_table(self.doc.as_table_mut(), &path, None)?;
+        set(table, parent.unwrap_or(""));
         Ok(FieldHome::PrefabOverride { instance, entity })
     }
 
@@ -493,7 +547,7 @@ impl SceneDocument {
             .get_mut("post_process")
             .and_then(|p| p.as_table_like_mut())
             .ok_or_else(|| "post_process in the scene is not a table".to_string())?;
-        for &(old, style, _) in crate::format::LEGACY_STYLE_KEYS {
+        for (old, style, _) in crate::format::legacy_style_keys() {
             if style == name {
                 post.remove(old);
             }
@@ -679,7 +733,9 @@ impl SceneDocument {
     /// `edit.key` the path inside it, through inline tables, as
     /// `echoes.count`. Only that value's text changes: a value that already says
     /// the same is left as written, and one that's replaced keeps its comment.
-    /// A species table left with nothing in it goes.
+    /// A new top-level table goes where `edit.after` says, and a table left with
+    /// nothing in it goes when `edit.drops_empty` says so: the table's package
+    /// knows its tables, the kernel none of them (#1591).
     pub fn apply_edit(&mut self, edit: &crate::edit::SceneEdit) -> Result<(), String> {
         let (leaf, inside) = edit
             .key
@@ -690,7 +746,7 @@ impl SceneDocument {
         {
             return Ok(());
         }
-        let anchor = self.new_table_position(&edit.table[0]);
+        let anchor = self.new_table_position(&edit.table[0], &edit.after);
         let table = header_table(self.doc.as_table_mut(), &edit.table, anchor)?;
 
         // The inline tables on the way, made only to set something.
@@ -728,14 +784,15 @@ impl SceneDocument {
             }
         }
         if edit.value.is_none() {
-            self.drop_empty(&edit.table, inside);
+            self.drop_empty(edit, inside);
         }
         Ok(())
     }
 
     /// After taking a value out: an inline table it leaves empty goes, and so does
-    /// a species table.
-    fn drop_empty(&mut self, table: &[String], inside: &[String]) {
+    /// the edit's table when it `drops_empty`.
+    fn drop_empty(&mut self, edit: &crate::edit::SceneEdit, inside: &[String]) {
+        let table = &edit.table;
         let Ok(header) = header_table(self.doc.as_table_mut(), table, None) else {
             return;
         };
@@ -748,27 +805,33 @@ impl SceneDocument {
                 header.remove(container);
             }
         }
-        let is_species = table.len() == 3 && table[0] == "living" && table[1] == "species";
-        if is_species && header.is_empty() {
-            let species = (self.doc.get_mut("living"))
-                .and_then(|item| item.as_table_like_mut())
-                .and_then(|living| living.get_mut("species"))
-                .and_then(|item| item.as_table_like_mut());
-            if let Some(species) = species {
-                species.remove(&table[2]);
+        let Some((name, above)) = table.split_last() else {
+            return;
+        };
+        if edit.drops_empty && header.is_empty() {
+            let root: &mut dyn toml_edit::TableLike = self.doc.as_table_mut();
+            let mut parent = Some(root);
+            for segment in above {
+                parent = parent
+                    .and_then(|at| at.get_mut(segment))
+                    .and_then(|item| item.as_table_like_mut());
+            }
+            if let Some(parent) = parent {
+                parent.remove(name);
             }
         }
     }
 
-    /// Where a new top-level table goes: after the tables of `[wooze]`, its zones
-    /// included, or after `[scene]`'s, so that `[living]` sits with the scene's
-    /// other settings rather than after its last entity. `None` if `name` is
-    /// already there.
-    fn new_table_position(&self, name: &str) -> Option<usize> {
+    /// Where a new top-level table goes: after the tables of the first of
+    /// `after` the file has (a `[wooze]` with its zones, say), else after
+    /// `[scene]`'s, so that a new table sits with the scene's other settings
+    /// rather than after its last entity. `None` if `name` is already there.
+    fn new_table_position(&self, name: &str, after: &[String]) -> Option<usize> {
         if self.doc.get(name).is_some() {
             return None;
         }
-        ["wooze", "scene"].iter().find_map(|anchor| {
+        let mut anchors = after.iter().map(String::as_str).chain(["scene"]);
+        anchors.find_map(|anchor| {
             let item = self.doc.get(anchor)?;
             let mut last = None;
             last_position(item, &mut last);
@@ -1671,5 +1734,111 @@ archetype = "floor"
             "{both}"
         );
         assert_eq!(doc.to_string(), PROPS);
+    }
+
+    fn set(table: &[&str], key: &str, value: Option<i64>) -> crate::edit::SceneEdit {
+        crate::edit::SceneEdit {
+            table: table.iter().map(|s| s.to_string()).collect(),
+            key: vec![key.to_string()],
+            value: value.map(crate::edit::SceneScalar::Int),
+            ..Default::default()
+        }
+    }
+
+    /// The kernel knows no package's tables (#1591): where a new one goes and
+    /// whether an emptied one goes are the edit's to say, here for tables no
+    /// package has.
+    #[test]
+    fn an_edits_own_rules_place_its_table_and_drop_it_empty() {
+        let text = "[scene]\nname = \"s\"\n\n[weather]\nrain = 1\n\n[[weather.front]]\nat = 2\n\n[entities.a]\narchetype = \"x\"\n";
+
+        // Saying nothing: a new table after [scene]'s, an emptied one kept
+        let mut doc = SceneDocument::from_str(text).unwrap();
+        doc.apply_edit(&set(&["flock", "kind", "crow"], "count", Some(3)))
+            .unwrap();
+        let after = doc.to_string();
+        let flock = after.find("[flock.kind.crow]").expect(&after);
+        assert!(flock < after.find("[weather]").unwrap(), "{after}");
+        assert!(!after.contains("[flock]\n"), "{after}");
+        doc.apply_edit(&set(&["flock", "kind", "crow"], "count", None))
+            .unwrap();
+        assert!(doc.to_string().contains("[flock.kind.crow]"), "kept");
+
+        // Saying both: after [weather] and its fronts, and gone once empty
+        let mut doc = SceneDocument::from_str(text).unwrap();
+        let mut edit = set(&["flock", "kind", "crow"], "count", Some(3));
+        edit.after = vec!["nowhere".into(), "weather".into()];
+        edit.drops_empty = true;
+        doc.apply_edit(&edit).unwrap();
+        let after = doc.to_string();
+        let flock = after.find("[flock.kind.crow]").expect(&after);
+        assert!(flock > after.find("[[weather.front]]").unwrap(), "{after}");
+        assert!(flock < after.find("[entities.a]").unwrap(), "{after}");
+        edit.value = None;
+        doc.apply_edit(&edit).unwrap();
+        assert!(!doc.to_string().contains("crow"), "{}", doc.to_string());
+        kept_lines(text, &doc.to_string(), &[]);
+    }
+
+    /// #1360: a parent written for an entity the file holds is its own
+    /// `parent =` (comment kept), a root's is taken away, and one a prefab
+    /// makes goes into its instance's overrides, `""` for a root
+    #[test]
+    fn a_parent_is_written_where_the_entity_is() {
+        let text = "[scene]
+name = \"p\"
+
+[prefabs.porch]
+template = \"lamp\"
+                    prefix = \"porch\"
+
+[prefabs.porch.overrides.bulb.light]
+intensity = 2.0
+
+                    [entities.table]
+
+[entities.cup]
+parent = \"table\" # on it
+
+                    [entities.cup.transform]
+position = [0, 1, 0]
+
+                    [entities.spoon.transform]
+position = [1, 0, 0]
+";
+        let mut doc = SceneDocument::from_str(text).unwrap();
+        assert_eq!(
+            doc.write_entity_parent("cup", Some("shelf")).unwrap(),
+            FieldHome::Entity
+        );
+        assert!(doc.to_string().contains("parent = \"shelf\" # on it"));
+        doc.write_entity_parent("spoon", Some("cup")).unwrap();
+        let home = doc
+            .write_entity_parent("porch_bulb", Some("table"))
+            .unwrap();
+        assert_eq!(home.table("porch_bulb", ""), "prefabs.porch.overrides.bulb");
+        let out = doc.to_string();
+        let file: crate::SceneFile = toml::from_str(&out).unwrap();
+        assert_eq!(file.entities["cup"].parent.as_deref(), Some("shelf"));
+        assert_eq!(file.entities["spoon"].parent.as_deref(), Some("cup"));
+        assert_eq!(
+            file.prefabs["porch"].overrides["bulb"]["parent"],
+            toml::Value::String("table".into())
+        );
+        assert_eq!(
+            file.prefabs["porch"].overrides["bulb"]["light"]["intensity"],
+            toml::Value::Float(2.0)
+        );
+
+        // Made roots: the file's lose the key, the prefab's says ""
+        doc.write_entity_parent("cup", None).unwrap();
+        doc.write_entity_parent("porch_bulb", None).unwrap();
+        let file: crate::SceneFile = toml::from_str(&doc.to_string()).unwrap();
+        assert_eq!(file.entities["cup"].parent, None);
+        assert_eq!(
+            file.prefabs["porch"].overrides["bulb"]["parent"],
+            toml::Value::String(String::new())
+        );
+        assert!(doc.write_entity_parent("ghost", Some("table")).is_err());
     }
 }

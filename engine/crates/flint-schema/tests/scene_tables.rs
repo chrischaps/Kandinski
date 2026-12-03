@@ -23,13 +23,20 @@ fn repo() -> PathBuf {
 }
 
 /// The engine's schema directories from the repository root: `schemas`,
-/// then each package's (#1332), as the resolver brings them.
+/// then each package's (#1332) and their parts with each other (#1863), as
+/// the resolver brings them.
 fn engine_dirs() -> Vec<String> {
-    let mut dirs = vec!["schemas".to_string()];
-    for (package, _) in flint_core::project::package_schema_dirs(&repo().join("schemas")) {
-        dirs.push(format!("packages/{package}/schemas"));
-    }
-    dirs
+    let root = repo();
+    flint_core::project::host_schema_dirs(&[root.join("schemas")], None)
+        .dirs
+        .iter()
+        .map(|d| {
+            d.strip_prefix(&root)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/")
+        })
+        .collect()
 }
 
 /// The engine's set: `schemas` and its packages'.
@@ -119,42 +126,73 @@ fn schemas_components_holds_only_components() {
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     assert!(tables.contains("wooze") && tables.contains("post_process"));
-    assert_eq!(
-        tables,
-        book_tables(),
-        "the engine's scene tables against the ones the book's Scene-level tables \
-         section names (docs/book/src/concepts/schemas.md): a new table needs its line there"
-    );
+    // The book is its own repository (#1753), cloned at docs/book; its CI
+    // runs this test with it in place. Without it there is nothing to hold
+    if let Some(named) = book_tables() {
+        assert_eq!(
+            tables, named,
+            "the engine's scene tables against the ones the book's Scene-level tables \
+             section names (docs/book/src/concepts/schemas.md, in chrischaps/flint-book): \
+             a new table needs its line there"
+        );
+    } else {
+        eprintln!("no book at docs/book: the scene tables' sentence is left to the book's CI");
+    }
     assert!(components.len() > 40 && !components.contains("wooze"));
 }
 
 /// The tables the book names in its one sentence listing them: every
 /// `` `[name]` `` on the line that opens "A scene file has tables". Was a
 /// count in this file, which #880's `panels` broke while the book's list
-/// went on naming five (#928).
-fn book_tables() -> BTreeSet<String> {
+/// went on naming five (#928). None with no book cloned at docs/book.
+fn book_tables() -> Option<BTreeSet<String>> {
     let page = repo().join("docs/book/src/concepts/schemas.md");
-    let text = std::fs::read_to_string(&page).unwrap();
+    let text = std::fs::read_to_string(&page).ok()?;
     let line = text
         .lines()
         .find(|l| l.starts_with("A scene file has tables that belong to no entity:"))
         .unwrap_or_else(|| panic!("{}: no sentence listing the scene tables", page.display()));
     // The sentence alone: the next says each is a `[table.<name>]`
     let sentence = line.split_once(". ").map_or(line, |(first, _)| first);
-    sentence
+    let named = sentence
         .split("`[")
         .skip(1)
         .filter_map(|rest| rest.split_once("]`").map(|(name, _)| name.to_string()))
-        .collect()
+        .collect();
+    Some(named)
 }
 
+/// Engine tables that are open (declare no fields), and why. An open table's
+/// schema checks nothing, so each names what checks it instead. An entry that
+/// is no table, or declares fields now, fails, so the list can't go stale.
+const OPEN_TABLES: &[(&str, &str)] = &[(
+    "field",
+    "each field under it is a table the scene names (#1014); \
+     flint_core::field::SceneFields checks their keys and zones, as `bad-field`",
+)];
+
 /// The registry loads them from `scene/`, with no lint, and each declares
-/// fields (none is open: an open table checks nothing).
+/// fields but for [`OPEN_TABLES`] (an open table checks nothing).
 #[test]
 fn the_registry_loads_the_engine_tables_clean() {
     let registry = engine_registry();
+    for (name, _) in OPEN_TABLES {
+        let table = registry
+            .get_table(name)
+            .unwrap_or_else(|| panic!("OPEN_TABLES: `{name}` is no scene table"));
+        assert!(
+            table.is_open(),
+            "OPEN_TABLES: `{name}` declares fields now: take it off the list"
+        );
+    }
     for table in registry.tables() {
-        assert!(!table.is_open(), "`{}` declares no fields", table.name);
+        let exempt = OPEN_TABLES.iter().any(|(name, _)| *name == table.name);
+        assert!(
+            exempt || !table.is_open(),
+            "`{}` declares no fields: an open table checks nothing; declare them, or \
+             name it in OPEN_TABLES with what checks it",
+            table.name
+        );
         assert!(table.description.is_some(), "`{}`", table.name);
         for (name, field) in &table.fields {
             assert!(
@@ -218,7 +256,7 @@ fn scenes() -> Vec<(String, toml::Table)> {
         .flatten()
         .map(|e| e.path())
         .filter(|d| d.join("flint.toml").is_file());
-    for dir in ["tests", "crates", "tools"]
+    for dir in ["tests", "crates", "packages", "tools"]
         .map(|d| root.join(d))
         .into_iter()
         .chain(games)

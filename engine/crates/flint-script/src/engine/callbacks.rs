@@ -20,7 +20,7 @@ use crate::errors::Failure;
 use flint_core::callbacks::{self as cb, Callback};
 use flint_core::EntityId;
 use flint_ecs::FlintWorld;
-use flint_runtime::GameEvent;
+use flint_runtime::{Contact, GameEvent};
 
 impl ScriptEngine {
     /// Call `callback` with `args` on `entity`'s script, as the entity the
@@ -203,9 +203,15 @@ impl ScriptEngine {
 
         for event in events {
             match event {
-                GameEvent::CollisionStarted { entity_a, entity_b } => {
-                    self.call_collision(*entity_a, *entity_b);
-                    self.call_collision(*entity_b, *entity_a);
+                GameEvent::CollisionStarted {
+                    entity_a,
+                    entity_b,
+                    contact,
+                } => {
+                    // Each side reads the normal pushing it away from the other
+                    let towards_a = contact.map(Contact::flipped);
+                    self.call_collision(*entity_a, *entity_b, towards_a);
+                    self.call_collision(*entity_b, *entity_a, *contact);
                 }
                 GameEvent::CollisionEnded { entity_a, entity_b } => {
                     self.call_collision_exit(*entity_a, *entity_b);
@@ -232,9 +238,23 @@ impl ScriptEngine {
         }
     }
 
-    fn call_collision(&mut self, entity: EntityId, other: EntityId) {
-        if self.defines(entity, |s| s.defines(Callback::Collision)) {
-            self.call(entity, cb::ON_COLLISION, (other.raw() as i64,));
+    /// `on_collision(other)`, or `on_collision(other, contact)` to a script
+    /// that takes the contact (#1772); `contact`'s normal points away from
+    /// `other`, towards `entity`.
+    fn call_collision(&mut self, entity: EntityId, other: EntityId, contact: Option<Contact>) {
+        let takes = self
+            .scripts
+            .get(&entity)
+            .and_then(|s| s.takes(Callback::Collision));
+        match takes {
+            Some(2) => {
+                let map = contact_map(contact.unwrap_or_default());
+                self.call(entity, cb::ON_COLLISION, (other.raw() as i64, map));
+            }
+            Some(_) => {
+                self.call(entity, cb::ON_COLLISION, (other.raw() as i64,));
+            }
+            None => {}
         }
     }
 
@@ -305,7 +325,8 @@ impl ScriptEngine {
             if action == "interact" && self.defines(entity_id, |s| s.defines(Callback::Interact)) {
                 // Read range from interactable component, fall back to 3.0
                 let (range, enabled) = get_interactable_config(entity_id, world);
-                if enabled && is_near_player(entity_id, world, range) {
+                let player = crate::lock_or_recover(&self.ctx).player;
+                if enabled && is_near_player(entity_id, world, range, player) {
                     self.call(entity_id, cb::ON_INTERACT, ());
                 }
             }
@@ -379,7 +400,7 @@ impl ScriptEngine {
     pub fn call_sequence_cues(
         &mut self,
         world: &mut FlintWorld,
-        cues: &[flint_animation::SequenceCueEvent],
+        cues: &[(EntityId, String, String)],
     ) {
         if cues.is_empty() {
             return;
@@ -388,37 +409,56 @@ impl ScriptEngine {
         flint_core::scope!("script::on_sequence_cue", cues.len());
         let _world_scope = self.lend(world);
 
-        for cue in cues {
-            if self.defines(cue.entity_id, |s| s.defines(Callback::SequenceCue)) {
+        for (entity, sequence, cue) in cues {
+            if self.defines(*entity, |s| s.defines(Callback::SequenceCue)) {
                 self.call(
-                    cue.entity_id,
+                    *entity,
                     cb::ON_SEQUENCE_CUE,
-                    (cue.sequence.clone(), cue.cue.clone()),
+                    (sequence.clone(), cue.clone()),
                 );
             }
         }
     }
 
-    /// Call on_animation_end(clip_name) for entities whose sprite animation completed.
-    pub fn call_sprite_anim_ends(
+    /// Call on_animation_event(clip, event) on the owning entity's script
+    /// for each `(entity, clip, event)` a playing clip passed, of any kind
+    /// of clip (ADR 0139 section 8, #1656).
+    pub fn call_animation_events(
         &mut self,
         world: &mut FlintWorld,
-        events: &[flint_animation::sprite_sync::SpriteAnimEndEvent],
+        events: &[(EntityId, String, String)],
     ) {
         if events.is_empty() {
             return;
         }
 
-        flint_core::scope!("script::on_animation_end", events.len());
+        flint_core::scope!("script::on_animation_event", events.len());
         let _world_scope = self.lend(world);
 
-        for event in events {
-            if self.defines(event.entity_id, |s| s.defines(Callback::AnimationEnd)) {
+        for (entity, clip, event) in events {
+            if self.defines(*entity, |s| s.defines(Callback::AnimationEvent)) {
                 self.call(
-                    event.entity_id,
-                    cb::ON_ANIMATION_END,
-                    (event.clip_name.clone(),),
+                    *entity,
+                    cb::ON_ANIMATION_EVENT,
+                    (clip.clone(), event.clone()),
                 );
+            }
+        }
+    }
+
+    /// Call on_animation_end(clip_name) for each `(entity, clip)` one-shot
+    /// that ended, of any kind of clip (ADR 0139 section 8).
+    pub fn call_animation_ends(&mut self, world: &mut FlintWorld, ends: &[(EntityId, String)]) {
+        if ends.is_empty() {
+            return;
+        }
+
+        flint_core::scope!("script::on_animation_end", ends.len());
+        let _world_scope = self.lend(world);
+
+        for (entity, clip) in ends {
+            if self.defines(*entity, |s| s.defines(Callback::AnimationEnd)) {
+                self.call(*entity, cb::ON_ANIMATION_END, (clip.clone(),));
             }
         }
     }
@@ -432,4 +472,24 @@ pub(super) fn name_of(script: &ScriptInstance, entity: EntityId) -> String {
     } else {
         script.entity_name.clone()
     }
+}
+
+/// `on_collision`'s second argument (#1772): `#{x, y, z, nx, ny, nz,
+/// impulse}`, all floats, the point and normal in world space.
+pub(crate) fn contact_map(contact: Contact) -> rhai::Dynamic {
+    let [x, y, z] = contact.point;
+    let [nx, ny, nz] = contact.normal;
+    let mut map = rhai::Map::new();
+    for (key, value) in [
+        ("x", x),
+        ("y", y),
+        ("z", z),
+        ("nx", nx),
+        ("ny", ny),
+        ("nz", nz),
+        ("impulse", contact.impulse),
+    ] {
+        map.insert(key.into(), rhai::Dynamic::from_float(f64::from(value)));
+    }
+    rhai::Dynamic::from_map(map)
 }

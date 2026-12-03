@@ -191,6 +191,8 @@ fn load_schemas(
         log::error!("Schemas: {e}. Loading the packed engine and game schemas instead");
         project::host_schema_dirs(&packed, Some(scene))
     });
+    // Only the packages this player has (#1529)
+    let dirs = flint_player::packages::built_schema_dirs(dirs);
     log::info!(
         "Schemas ({}): {}",
         dirs.source.name(),
@@ -200,11 +202,13 @@ fn load_schemas(
             .collect::<Vec<_>>()
             .join(", ")
     );
-    let registry =
-        flint_schema::SchemaRegistry::load_from_directories(&dirs.dirs).unwrap_or_else(|e| {
+    let mut registry = flint_schema::SchemaRegistry::load_from_directories(&dirs.dirs)
+        .unwrap_or_else(|e| {
             log::warn!("Failed to load schemas: {e}");
             flint_schema::SchemaRegistry::new()
         });
+    // What it lacks is the player's line to name (#1601)
+    flint_player::packages::mark_built_without(&mut registry);
     (registry, dirs)
 }
 
@@ -384,7 +388,13 @@ impl DevProfile {
             _ => String::new(),
         };
         if !quality.is_empty() && options.read_quality(&quality).is_err() {
-            for e in flint_player::QualitySettings::default().apply_str(&quality) {
+            // A feature's `<package>.<key>` is judged once the renderer
+            // exists (#1783)
+            for e in flint_player::QualitySettings::default()
+                .apply_str(&quality)
+                .into_iter()
+                .filter(|e| !e.is_unknown_feature_key())
+            {
                 log::warn!("Dev profile quality: {e}");
             }
         }

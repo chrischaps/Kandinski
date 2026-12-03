@@ -1,6 +1,7 @@
 //! What F2 shows (#1078), and the frame-time graph's share of it: the
 //! frame history (`frame_history.rs`) and the hitch detector (`hitch.rs`)
-//! turned into what `flint_debug_ui::FrameGraph` draws.
+//! turned into the kernel's `flint_package::hud::GraphFrame`s, which the
+//! run's debug HUD draws (`DebugHud::graph`, #1559).
 //!
 //! F2 steps through [`StatsView`]: off, the full overlay (the graph, its
 //! counters and the rendering stats), the graph alone in a corner, small
@@ -31,35 +32,28 @@ impl StatsView {
         self != StatsView::Off
     }
 
-    /// The next view, for an F2 press. A build without the debug HUD has
-    /// no graph, so F2 there opens and closes the full overlay.
-    pub fn next(self) -> StatsView {
+    /// The next view, for an F2 press. `graph`: the run has a debug HUD to
+    /// draw the graph; without one F2 opens and closes the full overlay.
+    pub fn next(self, graph: bool) -> StatsView {
         match self {
             StatsView::Off => StatsView::Full,
-            StatsView::Full if cfg!(feature = "debug-hud") => StatsView::Graph,
+            StatsView::Full if graph => StatsView::Graph,
             StatsView::Full | StatsView::Graph => StatsView::Off,
         }
     }
 }
 
-#[cfg(feature = "debug-hud")]
 pub(crate) use graph::{StatsGraph, COMPACT_SECS, GRAPH_SECS};
 
 /// The frame-time graph's part of the F2 overlay, lent to the HUD pass
 /// for one frame. Without the debug HUD there is none.
 pub(crate) struct OverlayGraph<'a> {
-    #[cfg(feature = "debug-hud")]
     pub(crate) graph: &'a mut StatsGraph,
-    #[cfg(feature = "debug-hud")]
     pub(crate) hitches: &'a super::hitch::HitchDetector,
     /// The display's refresh period, ms: the graph's budget line.
-    #[cfg(feature = "debug-hud")]
     pub(crate) budget_ms: f32,
-    #[cfg(not(feature = "debug-hud"))]
-    _none: std::marker::PhantomData<&'a ()>,
 }
 
-#[cfg(feature = "debug-hud")]
 impl super::state::Stats {
     /// This frame's graph, while F2 shows anything: its frames filled in
     /// from the history, and the budget from `refresh` (the display's
@@ -86,24 +80,23 @@ impl super::PlayerApp {
     /// so a hitch in them names the callback (as under `--perf`).
     pub(super) fn set_stats_view(&mut self, view: StatsView) {
         self.stats.view = view;
+        let graph = self.hud.debug.is_some();
         let perf = &mut self.stats.perf;
         self.core.script.set_timing(view.is_open() || perf.readout);
         // The graph spans seconds, not frames: at a high refresh rate the
         // history's 600 frames are less, so it keeps the seconds too (it
         // grows once; the perf readout's ten seconds are more already)
-        #[cfg(feature = "debug-hud")]
-        if view.is_open() && !perf.readout {
+        if graph && view.is_open() && !perf.readout {
             perf.keep_secs(Some(graph::KEEP_SECS));
         }
     }
 }
 
-#[cfg(feature = "debug-hud")]
 mod graph {
     use super::super::frame_history::{Frame, FrameHistory};
     use super::super::hitch::{Hitch, HitchDetector};
     use super::super::perf::Phase;
-    use flint_debug_ui::widgets::{Band, FrameGraph, GraphFrame, HitchCounters, BANDS};
+    use flint_package::hud::{Band, GraphFrame, HitchCounters, BANDS};
     use std::fmt::Write as _;
 
     /// The seconds the full graph spans, and the compact one.
@@ -150,10 +143,10 @@ mod graph {
         }
     }
 
-    /// The graph's state, kept across frames; see the module docs.
+    /// The graph's state, kept across frames; see the module docs. The
+    /// widget that draws it (its ceiling and mesh) is the debug HUD's.
     #[derive(Default)]
     pub(crate) struct StatsGraph {
-        pub(crate) widget: FrameGraph,
         /// The frames handed to the widget, oldest first: the last
         /// [`GRAPH_SECS`]. The buffer grows to hold them once, then keeps
         /// its room.
@@ -298,6 +291,16 @@ pub(crate) struct Row {
     pub(crate) tone: Tone,
 }
 
+/// The line above F2's numbers while pass knobs are on (#1412), in the
+/// alert colour: the times under it are a knobbed frame's, not the game's.
+/// `None` without knobs, so a plain run's overlay is as it was.
+pub(crate) fn pass_knobs_row(knobs: Option<&str>) -> Option<Row> {
+    knobs.map(|k| Row {
+        text: format!("Pass knobs: {k}"),
+        tone: Tone::Alert,
+    })
+}
+
 /// How long the last frame that created GPU objects stays named under
 /// `Alloc/frame`, seconds of game time.
 pub(crate) const LAST_ALLOC_SECS: f64 = 10.0;
@@ -365,12 +368,45 @@ pub(crate) fn gpu_alloc_rows(
     if m.glyph_atlases > 0 {
         rows.push(row(format!("  glyphs {}", b(m.glyph_atlases)), Tone::Quiet));
     }
-    rows.push(row(format!("  meshes {}", b(m.mesh_buffers)), Tone::Quiet));
-    if let Some((buffers, textures)) = stats.device_memory {
-        rows.push(row(
-            format!("Device: {} buffers, {} textures", b(buffers), b(textures)),
+    // Every buffer flint-render holds, by class (#1403)
+    let k = &m.buffers;
+    rows.push(row(format!("Buffers: {}", b(k.total())), Tone::Calm));
+    rows.push(row(
+        format!("  geometry {}  storage {}", b(k.geometry), b(k.storage)),
+        Tone::Quiet,
+    ));
+    rows.push(row(
+        format!("  uniform {}  staging {}", b(k.uniform), b(k.staging)),
+        Tone::Quiet,
+    ));
+    if k.other > 0 {
+        rows.push(row(format!("  other {}", b(k.other)), Tone::Quiet));
+    }
+    rows.push(row(
+        format!("  meshes {} of the geometry", b(m.mesh_buffers)),
+        Tone::Quiet,
+    ));
+    match stats.device_memory {
+        Some((buffers, textures)) => {
+            rows.push(row(
+                format!("Device: {} buffers, {} textures", b(buffers), b(textures)),
+                Tone::Quiet,
+            ));
+            // wgpu's own (its zero buffer, indirect validation a frame in
+            // flight) and egui's
+            rows.push(row(
+                format!(
+                    "  {} of its buffers not flint-render's",
+                    b(buffers.saturating_sub(k.total()))
+                ),
+                Tone::Quiet,
+            ));
+        }
+        // The web has no device total: say whose buffers those are
+        None => rows.push(row(
+            "  flint-render's own; no device total".to_string(),
             Tone::Quiet,
-        ));
+        )),
     }
     rows
 }
@@ -390,10 +426,43 @@ mod gpu_alloc_tests {
                 model_textures: 20 << 20,
                 glyph_atlases: 0,
                 mesh_buffers: 3 << 20,
+                buffers: flint_render::gpu_counts::BufferMemory {
+                    geometry: 7 << 20,
+                    storage: 1 << 20,
+                    uniform: 2 << 20,
+                    ..Default::default()
+                },
             },
             device_memory: Some((12 << 20, 96 << 20)),
             ..Default::default()
         }
+    }
+
+    /// #1403: the buffers by class, and on a device with no total (the
+    /// web) whose they are
+    #[test]
+    fn the_buffers_read_by_class_with_or_without_a_device_total() {
+        let mut s = stats(GpuCalls::default());
+        let rows = gpu_alloc_rows(&s, None);
+        let text: Vec<&str> = rows.iter().map(|r| r.text.as_str()).collect();
+        let at = text.iter().position(|t| *t == "Buffers: 10.0 MB").unwrap();
+        assert_eq!(
+            &text[at..],
+            [
+                "Buffers: 10.0 MB",
+                "  geometry 7.0 MB  storage 1.0 MB",
+                "  uniform 2.0 MB  staging 0 KB",
+                "  meshes 3.0 MB of the geometry",
+                "Device: 12.0 MB buffers, 96.0 MB textures",
+                "  2.0 MB of its buffers not flint-render's",
+            ]
+        );
+        s.device_memory = None;
+        let rows = gpu_alloc_rows(&s, None);
+        assert_eq!(
+            rows.last().unwrap().text,
+            "  flint-render's own; no device total"
+        );
     }
 
     #[test]
@@ -418,10 +487,9 @@ mod gpu_alloc_tests {
             steady.iter().all(|r| !r.text.contains("glyphs")),
             "no atlas, no row"
         );
-        assert_eq!(
-            steady.last().unwrap().text,
-            "Device: 12.0 MB buffers, 96.0 MB textures"
-        );
+        assert!(steady
+            .iter()
+            .any(|r| r.text == "Device: 12.0 MB buffers, 96.0 MB textures"));
 
         let spawned = GpuCalls {
             buffers: 2,
@@ -445,6 +513,16 @@ mod gpu_alloc_tests {
             !later[1].text.contains("last"),
             "forgotten after {LAST_ALLOC_SECS} s"
         );
+    }
+
+    /// #1412: knobs on, a line in the alert colour above the GPU rows;
+    /// off, none.
+    #[test]
+    fn the_gpu_section_says_when_pass_knobs_are_on() {
+        let row = pass_knobs_row(Some("repeating Scene x8")).expect("a row");
+        assert_eq!(row.text, "Pass knobs: repeating Scene x8");
+        assert_eq!(row.tone, Tone::Alert);
+        assert_eq!(pass_knobs_row(None), None);
     }
 }
 
@@ -520,40 +598,43 @@ mod tests {
         let mut v = StatsView::Off;
         let mut seen = vec![];
         for _ in 0..4 {
-            v = v.next();
+            v = v.next(true);
             seen.push(v);
         }
-        if cfg!(feature = "debug-hud") {
-            assert_eq!(
-                seen,
-                [
-                    StatsView::Full,
-                    StatsView::Graph,
-                    StatsView::Off,
-                    StatsView::Full
-                ]
-            );
-        } else {
-            assert_eq!(
-                seen,
-                [
-                    StatsView::Full,
-                    StatsView::Off,
-                    StatsView::Full,
-                    StatsView::Off
-                ]
-            );
+        assert_eq!(
+            seen,
+            [
+                StatsView::Full,
+                StatsView::Graph,
+                StatsView::Off,
+                StatsView::Full
+            ]
+        );
+        // With no debug HUD in the run there is no graph to step to
+        let mut v = StatsView::Off;
+        let mut seen = vec![];
+        for _ in 0..4 {
+            v = v.next(false);
+            seen.push(v);
         }
+        assert_eq!(
+            seen,
+            [
+                StatsView::Full,
+                StatsView::Off,
+                StatsView::Full,
+                StatsView::Off
+            ]
+        );
     }
 
-    #[cfg(feature = "debug-hud")]
     mod graph {
         use super::super::super::frame_history::{ClockSample, Frame, FrameHistory};
         use super::super::super::hitch::{Cause, Hitch, HitchDetector, HitchNote};
         use super::super::super::perf::Phase;
         use super::super::graph::*;
         use flint_core::frame_notes::{FrameNote, NoteKind};
-        use flint_debug_ui::widgets::Band;
+        use flint_package::hud::Band;
         use std::time::Duration;
 
         fn ms(n: f64) -> Duration {

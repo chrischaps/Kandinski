@@ -1,11 +1,11 @@
 # ADR 0122: What a game's `engine/` carries: one tree under a budget, no binary twice
 
-Status: accepted, 2026-11-14 (#759). Decision 1's split was made on 2026-11-20 (#984, [ADR 0131](0131-the-examples-are-a-project-of-their-own.md)): see "The examples leave" under Measured. The engine area's budget moved on 2026-11-20 (#1303): see "The engine area grows by its code".
+Status: accepted, 2026-11-14 (#759). Decision 1's split was made on 2026-11-20 (#984, [ADR 0131](0131-the-examples-are-a-project-of-their-own.md)): see "The examples leave" under Measured. The engine area's budget moved on 2026-11-20 (#1303): see "The engine area grows by its code"; and again on 2026-11-27 (#1599), when the check began sizing files as git stores them: see "Measured as git stores it" The book left for its own repository on 2026-11-28 (#1753): see "The book leaves". The tests area filled on 2026-11-29 and was packed rather than raised (#1918): see "Packed, not raised".
 
 ## Context
 
 A game carries the engine as a subtree (`git subtree add --prefix=engine ...
---squash`, [Building a Game Project](../book/src/guides/building-a-game-project.md)),
+--squash`, [Building a Game Project](https://docs.chaps.dev/flint/guides/building-a-game-project.html)),
 and a subtree is the whole tree. So every byte tracked here is a byte in every
 game clone, every game worktree and every CI checkout of a game, and in every
 agent worktree of the engine itself (#762).
@@ -43,12 +43,12 @@ carries, with a decision on moving the heavy part out of the subtree.
 
    | What | Budget | Measured at the decision |
    |---|---|---|
-   | The whole tree, which a game's `engine/` is | 185 MB, 175 since #984 | 168.8 MB; 158.0 at #984 |
+   | The whole tree, which a game's `engine/` is | 185 MB, 175 since #984, 107 since #1753 (held at #1918) | 168.8 MB; 158.0 at #984; 97.0 at #1753; 105.3 at #1918, 93.1 packed |
    | the examples (gone since #984) | 52 MB | 45.3 MB |
-   | the book (`docs/`) | 78 MB | 70.2 MB |
-   | tests (`tests/`, the golden PNGs) | 27 MB, 50 since #984 | 23.4 MB; 45.7 at #984 |
+   | the book (`docs/`), its own repository since #1753 | 78 MB, 11 since #1753 (what stays: packages' pages, notes, ADRs), 14 since #1842 | 70.2 MB; 9.5 at #1753; 11.0 at #1842 |
+   | tests (`tests/`, the golden PNGs) | 27 MB, 50 since #984 (held at #1918) | 23.4 MB; 45.7 at #984; 49.9 at #1918, 37.7 packed |
    | `showcase_game/` | 16 MB, 18 since #984 | 13.8 MB; 16.2 at #984 |
-   | the engine proper (crates, schemas, styles, scripts, tools) | 20 MB, 23 since #1303 | 16.1 MB; 20.5 at #1303 |
+   | the engine proper (crates, schemas, styles, scripts, tools) | 20 MB, 23 since #1303, 25 since #1599, 28 since #1842 | 16.1 MB; 20.5 at #1303; 23.1 at #1599; 25.2 at #1842 |
    | one file | 8 MB | `MetalRoughSpheres.glb` excepted (11 MB of Khronos geometry) |
    | one texture, loose or in a `.glb` | 2048 texels a side, 3 MB | |
 
@@ -140,8 +140,8 @@ carries, with a decision on moving the heavy part out of the subtree.
 
 "Before" is main at the merge (#760 had just added the showcase's sounds);
 the Context's 390 MB and 115 MB are the same tree a few commits earlier.
-`size-check.py` measures files on disk, so its 168.8 MB counts a Windows
-checkout's line endings. The game numbers are a throwaway repository with the engine added as a
+`size-check.py` measured files on disk then, so its 168.8 MB counts a Windows
+checkout's line endings (since #1599 it sizes them as git stores them). The game numbers are a throwaway repository with the engine added as a
 squashed subtree from this checkout, before and after.
 
 ### The first breach (#1276, 2026-11-18)
@@ -200,3 +200,143 @@ whole-tree budget (175 MB, 158.2 measured) has room for it. At the rate
 measured here that is a week or two of work, so the next breach is expected
 soon; when it comes, the question to argue is whether source code needs
 a byte budget at all, rather than another tenth.
+
+### Measured as git stores it (#1599, 2026-11-27)
+
+The engine area crossed 23 MB on main at #1532 (8136d914, 23.019 MB) and was
+23.116 MB by ac3efde6, so every PR and every push to main failed CI's
+`rustfmt` job (which runs `scripts/ci.sh`) at size-check, and nothing after
+it in `ci.sh` ran there for the day. It grew 0.43 MB in the 25 hours before
+(22.683 MB at 219fbac5), spread over the packages work (epics #1548, #1561),
+no single merge more than 52 KB (procgen's move to its package folder).
+
+Two changes. **The check sizes each file as git stores it**: an unchanged
+file is its index blob, whose size git already knows, and a changed one its
+bytes on disk, less one a CRLF when git stores it LF. Before, it summed
+`stat()` sizes, so a Windows checkout (`* text=auto`, 1,942 text files written
+CRLF) read the engine area 0.58 MB high: 23.7 MB to CI's 23.1. Every land
+from a Windows worktree since #1335 needed a `--verify` wrapper that passed
+only that one line, and the wrapper hid a real breach until CI found it.
+Measured on 3d2151cc, the area totals by the new check equal `git cat-file`
+sums of the index blobs to the byte, in every area. It takes 0.7 s here, where
+the `stat()` sum took 0.46.
+
+**The budget moves by the decision's own rule**, the measurement and about a
+tenth: **25 MB**. #1303 asked whether source code needs a byte budget at all;
+the answer for now is that it keeps one, as a tripwire rather than a
+constraint. Size is not what the modularity work is held to (Chris,
+2026-11-27): its gates are dependency rules, which crate may name which and
+that each package's subset builds. What a budget still catches is bulk that
+isn't code, a generated file or a vendored tree committed in passing, which
+the per-file and texture caps don't when it comes as many small files. At
+the last day's rate this is a week or two of room again, so the next breach
+should ask the question afresh: an engine-area budget that only ever moves
+is a chore, and the tree's own 175 MB budget would still catch the bulk.
+
+### The book leaves (#1753, 2026-11-28)
+
+The book was the largest part left: 75.3 MB of the 162.7 MB tree on main
+f1f66e36, by `size-check.py --report` (as git stores it). It moved to
+[chrischaps/flint-book](https://github.com/chrischaps/flint-book), with its
+history (`git subtree split --prefix=docs/book`), and is cloned at
+`docs/book` inside a Flint checkout, gitignored, the way `flint-examples/`
+is, so every tool that finds it keeps its path. A package's pages stay in
+`packages/<name>/docs/` (#1563): 7.9 MB of what the area still counts, with
+`docs/`' notes and ADRs the other 1.6.
+
+| | Before (main f1f66e36) | After |
+|---|---|---|
+| A game's `engine/` (the tracked tree) | 162.7 MB, 2,520 files | 97.0 MB, 2,249 files |
+| the book's area | 75.3 MB | 9.5 MB |
+
+The whole-tree budget goes to 107 MB and the book's area to 11 MB, each the
+measurement and about a tenth. What the move costs is the one it cost the
+examples: the book's checks against the code (the script API, the
+environment page, the crate table, docs-check over its pages) run in the
+book's CI against Flint's `main`, on every push there and nightly, instead
+of failing the Flint PR that made a page stale. A change the book describes
+gets a companion PR there (`docs/CLAUDE.md`).
+
+### Both full again, both raised (#1842, 2026-11-29)
+
+On main 2a4c6945 the engine area is 25,155,438 bytes and the book's
+11,004,185, each over its budget, so `scripts/ci.sh` stopped at size-check on
+`main` and on every branch cut from it. The engine crossed with #1834 (the
+terrain's normal, slope and layer weights) and kept growing by its code:
+#1836's instancing and #1841's scatter since. The book crossed because Phase
+4a (#1734) moves each feature's page into its package (`packages/<name>/docs/`,
+#1563), where it counts here for the first time: 9.35 MB of the area is the
+packages' pages already, the notes and ADRs the other 1.65.
+
+What Phase 4a still moves, measured in flint-book: the ocean and grass
+pages (29 KB together; comic panels' already moved) and their images,
+`ocean-hero`, `water-bodies`, `render-mode-underwater`, `grass-ground` and
+`grass-meadow`: 5.16 MB as the book stores them, about 1.7 MB as the
+128-colour palettes the book's images are packed to (#1741's two ocean
+images went from 2.1 to 0.67 MB that way). An image only a package's pages
+show lives in that package's `docs/images/` (`docs/CLAUDE.md`).
+
+| | Measured (main 2a4c6945) | Budget before | Budget after |
+|---|---|---|---|
+| the engine proper | 25.16 MB | 25 MB | **28 MB** |
+| the book's area | 11.00 MB | 11 MB | **14 MB** |
+| the whole tree | 99.99 MB | 107 MB | 107 MB |
+
+Chris decided to raise both (2026-11-29). The engine's goes by the rule, the
+measurement and about a tenth. The book's is the measurement, Phase 4a's
+pages and palette images, and about a tenth of that. The whole tree's budget
+stays: with 7 MB left it is now the tighter of the two tripwires, which is
+what the last section asked of it, the one that catches bulk whichever area
+it lands in. An image moved at its full size, not packed, is what would
+reach it first.
+
+### Packed, not raised (#1918, 2026-11-29)
+
+Phase 4a (#1905) gave each package its own golden list, and the tests area
+went from about 45.7 to 49.9 MB of its 50, the tree to 105.3 of 107, by
+`size-check.py --report` on main 86f1e156. The next golden of any size would
+have failed the check, and Phase 4b (#1909) adds goldens: each style package
+carries its cases and its book pages (#1745).
+
+Two ways were open: raise tests to 60 MB and the tree to 117 (cheap, and in
+line with Chris's priority of dependency structure over size, 2026-11-27),
+or find the room. The room was there, and was waste: all 136 golden PNGs
+(`crates/flint-cli/tests/golden/*.png`, `packages/<name>/goldens/*.png`) were
+RGBA with every pixel opaque, written by `RgbaImage::save` at the `png`
+crate's fast setting. `flint goldens` reads both sides `to_rgba8()`, so the
+same pixels in RGB (or an exact palette, where a render has 256 colours or
+fewer) is the same golden.
+
+| | Before (main 86f1e156) | After |
+|---|---|---|
+| the 136 golden PNGs | 29.41 MB | 17.14 MB, every pixel equal (decoded RGBA, old blob against new) |
+| `packages/rig/goldens` (87 PNGs) | 20.30 MB | 11.93 MB |
+| tests | 49.9 MB of 50 | **37.7 MB** of 50 |
+| the whole tree | 105.3 MB of 107 | **93.1 MB** of 107 |
+
+So **both budgets stay**. Three changes keep the room: `pack_book_images.py
+--goldens` packed them (its candidates and pixel check, as for the book in
+#1276); `flint goldens --bless` writes a golden packed (`save_golden`: RGB
+when every pixel is opaque, the encoder's best zlib), so a re-bless doesn't
+bring the bytes back; and `size-check.py` refuses a golden PNG with an alpha
+channel, as it does a book PNG, naming the tool, which catches a golden
+copied in by hand, such as a WARP variant from CI's artifact. A golden that
+needs its transparency goes in `ALPHA_EXCEPTIONS` with why.
+
+**What Phase 4b adds.** By ticket: the ADR (#1910) and the frame's
+refactors (#1911 to #1914) are code, the engine area, a few hundred KB at
+most. #1917, the gate, is a script. The bytes come with #1915 (the first
+style package) and #1916 (the rest, a family a PR): moving a family's cases
+and goldens into its package is size-neutral within tests, and the new cases
+for a build without the package (the kernel drawing with the style left out)
+are a few small goldens each, so 12.3 MB of tests room is ample. The pages
+are the weight: `concepts/stylize-passes.md` and `guides/stylized-rendering.md`
+in flint-book reference 120 images, **26.3 MB as the book stores them** (the
+largest are RGB, not yet palettes: `watercolor-sweep-layers.png` 2.4 MB). A
+sample of six went to 38% as the book's 128-colour palettes (9.13 to
+3.44 MB), so the move is about 10 to 13 MB packed. That is past the book
+area's 0.7 MB of headroom and most of the tree's 13.9. So the next budget
+to argue is the book's, at #1915: pack each image as it moves (#1842's rule:
+an image only a package's pages show lives in that package's `docs/images/`,
+packed), measure, and then decide the book area and the tree against those
+numbers rather than a tenth of today's.

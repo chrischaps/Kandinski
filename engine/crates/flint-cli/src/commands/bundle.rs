@@ -187,7 +187,8 @@ pub struct BundleConfig {
 
 /// `bundle.toml`'s `[web]`: one game's entry in the page's `games.json`
 /// (the chooser's card, the gate's words, the film for a browser without
-/// WebGPU). `tools/play-site/games.toml` documents each key.
+/// WebGPU). `flint export web --meta` sets the same keys; play.chaps.dev's
+/// `games.toml` (chrischaps/play.chaps.dev) documents each one.
 #[derive(Debug, Default, Clone, Deserialize, serde::Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct WebMeta {
@@ -260,16 +261,121 @@ fn package_key(at: &str, package: &str) -> String {
     )
 }
 
-/// Mounts each package's schemas beside every engine schema directory a game
+/// The package schema directories a game's bundle packs (#1332, #1529).
+#[derive(Default)]
+struct PackageSchemas {
+    /// For each engine schema directory's bundle path, the package
+    /// directories it brings, in order.
+    brought: BTreeMap<String, Vec<String>>,
+    /// The bundle paths of the package directories `[packages]` leaves out:
+    /// neither mounted nor listed, even when `bundle.toml` names one.
+    left_out: BTreeSet<String>,
+    /// What `[packages]` lets in, held to the packed engine's manifests;
+    /// `None` without the table (every package is in).
+    in_use: Option<flint_core::package::InUse>,
+}
+
+/// A game's listed schema layers as bundle paths (#1521). One in the game's
+/// tree is its own path. One outside it (`../schemas`, an absolute path) is
+/// read from the disk, from the game's root, and packed where
+/// `flint bundle <scene>` would pack it: inside a mount that holds it
+/// (`../schemas/examples` at `engine/schemas/examples`, once `../schemas`
+/// is at `engine/schemas`), else at `engine/schemas` when the game has none
+/// of its own, else at `external/N`. A layer is placed after every layer
+/// that holds it, so it lands inside theirs whatever order the list gives;
+/// the list keeps its order. A layer outside the game that isn't a folder
+/// refuses the bundle, as it refuses every other command.
+fn place_outside_layers(
+    root: &Path,
+    listed: Vec<String>,
+    mounts: &mut BTreeMap<String, PathBuf>,
+) -> Result<Vec<String>> {
+    let outside = |s: &str| s.starts_with("..") || Path::new(s).is_absolute();
+    let mut found: Vec<(usize, PathBuf)> = Vec::new();
+    for (i, s) in listed.iter().enumerate().filter(|(_, s)| outside(s)) {
+        let dir = root.join(s);
+        let real = std::fs::canonicalize(&dir)
+            .ok()
+            .filter(|d| d.is_dir())
+            .with_context(|| {
+                format!(
+                    "schema directory not found: {s} (listed for {})",
+                    root.display()
+                )
+            })?;
+        found.push((i, real));
+    }
+    // List order, but each layer's holders (outermost first) before it
+    let mut order: Vec<usize> = Vec::new();
+    for (i, real) in &found {
+        let mut holders: Vec<&(usize, PathBuf)> = found
+            .iter()
+            .filter(|(_, other)| other != real && real.starts_with(other))
+            .collect();
+        holders.sort_by_key(|(_, other)| other.components().count());
+        for j in holders.into_iter().map(|(j, _)| *j).chain([*i]) {
+            if !order.contains(&j) {
+                order.push(j);
+            }
+        }
+    }
+    let mut placed = listed;
+    for i in order {
+        let real = &found.iter().find(|(j, _)| *j == i).unwrap().1;
+        let inside = inside_a_mount(real, mounts);
+        let at = match inside {
+            Some(key) => key,
+            None => {
+                let at = if !mounts.contains_key("engine/schemas")
+                    && !root.join("engine/schemas").is_dir()
+                {
+                    "engine/schemas".to_string()
+                } else {
+                    (1..)
+                        .map(|n| format!("external/{n}"))
+                        .find(|at| !mounts.contains_key(at) && !root.join(at).exists())
+                        .unwrap()
+                };
+                mounts.insert(at.clone(), root.join(&placed[i]));
+                at
+            }
+        };
+        crate::output::say!("schemas {} packed at {at}", placed[i]);
+        placed[i] = at;
+    }
+    Ok(placed)
+}
+
+/// The bundle path of `dir` (a canonical path) when a mount holds it: under
+/// the nearest such mount, by what is left below it (`engine/schemas` for
+/// the mounted folder itself, `engine/schemas/examples` inside it).
+fn inside_a_mount(dir: &Path, mounts: &BTreeMap<String, PathBuf>) -> Option<String> {
+    mounts
+        .iter()
+        .filter_map(|(at, from)| {
+            let rel = dir.strip_prefix(std::fs::canonicalize(from).ok()?).ok()?;
+            let key = match normalize(rel) {
+                rel if rel.is_empty() => at.clone(),
+                rel => join_key(at, &rel),
+            };
+            Some((rel.components().count(), key))
+        })
+        .min_by_key(|(depth, _)| *depth)
+        .map(|(_, key)| key)
+}
+
+/// Mounts the packages' schemas beside every engine schema directory a game
 /// packs: a mount's, or one of `listed` in the game's own tree (a subtree's
-/// `engine/schemas`), and returns, for each such directory's bundle path,
-/// the package directories it brings, in order. A listed path outside the
-/// game (`../schemas`) isn't packed, so it brings nothing either.
+/// `engine/schemas`). A listed layer outside the game (`../schemas`) has a
+/// mount by now ([`place_outside_layers`]), so it brings its packages. With a `[packages]` list (`list`)
+/// only the packages it lets in come (#1529), as `flint check` and the
+/// player read the same project; its mistakes refuse the bundle.
 fn mount_package_schemas(
     root: &Path,
     listed: &[String],
     mounts: &mut BTreeMap<String, PathBuf>,
-) -> BTreeMap<String, Vec<String>> {
+    list: Option<&flint_core::package::PackageList>,
+) -> Result<PackageSchemas> {
     let inside = |s: &&String| !s.starts_with("..") && !Path::new(s.as_str()).is_absolute();
     let engines: Vec<(String, PathBuf)> = mounts
         .iter()
@@ -282,15 +388,23 @@ fn mount_package_schemas(
                 .map(|s| (s.clone(), root.join(s))),
         )
         .collect();
-    let mut brought: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let dirs: Vec<PathBuf> = engines.iter().map(|(_, dir)| dir.clone()).collect();
+    let in_use =
+        flint_core::project::packages_in_use(list, &dirs).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let mut out = PackageSchemas::default();
     for (at, dir) in engines {
         for (package, from) in flint_core::project::package_schema_dirs(&dir) {
             let key = package_key(&at, &package);
+            if in_use.as_ref().is_some_and(|u| !u.is_on(&package)) {
+                out.left_out.insert(key);
+                continue;
+            }
             mounts.entry(key.clone()).or_insert(from);
-            brought.entry(at.clone()).or_default().push(key);
+            out.brought.entry(at.clone()).or_default().push(key);
         }
     }
-    brought
+    out.in_use = in_use;
+    Ok(out)
 }
 
 impl BundleConfig {
@@ -471,12 +585,17 @@ fn collect_under(root: &Path, rules: &Rules) -> Result<Vec<String>> {
 /// `flint.toml`'s `[project.diagnostics] allow` (#795) leaves out what it
 /// names, from the reference pass as from each scene's check (#1060), so
 /// a bundle refuses what `flint check` reports and nothing more.
-pub fn check_packed(files: &BTreeMap<String, Vec<u8>>, schemas: &[String]) -> check::Report {
+pub fn check_packed(
+    files: &BTreeMap<String, Vec<u8>>,
+    schemas: &[String],
+    packages: Option<&flint_core::package::InUse>,
+) -> check::Report {
     let source: MemorySource = files.iter().map(|(p, b)| (p.as_str(), b.clone())).collect();
     let mut subject = Subject::packed(
         files.keys().cloned().collect(),
         Schemas::Listed(schemas.to_vec()),
     );
+    subject.packages = packages.cloned();
     vfs::scoped(Arc::new(source), || {
         // A manifest that doesn't read was refused when the pack read its
         // name and start scene; with none packed, nothing is allowed
@@ -573,6 +692,10 @@ pub struct Packed {
     /// How many diagnostics `[project.diagnostics] allow` left out of the
     /// check, counted as `flint check` counts them (#1060).
     pub allowed: usize,
+    /// The packages the project's `[packages]` lets in, by name; `None` with
+    /// no list, which is every package. `flint export web` builds the web
+    /// player from it (#1537).
+    pub packages: Option<BTreeSet<String>>,
 }
 
 pub fn run(args: BundleArgs) -> Result<()> {
@@ -605,6 +728,9 @@ struct Gathered {
     out_dir: PathBuf,
     /// Files that stay in the main bundle whatever `[late]` says.
     main_only: BTreeSet<String>,
+    /// What the project's `[packages]` lets in (#1529): the check names a
+    /// left-out package's component or table by the line to add.
+    packages: Option<flint_core::package::InUse>,
 }
 
 pub fn pack(args: BundleArgs) -> Result<Packed> {
@@ -617,7 +743,7 @@ pub fn pack(args: BundleArgs) -> Result<Packed> {
 }
 
 /// Whether `flint bundle` was handed one scene rather than a game folder.
-fn is_scene_file(path: &Path) -> bool {
+pub(crate) fn is_scene_file(path: &Path) -> bool {
     path.is_file() && normalize(path).ends_with(".scene.toml")
 }
 
@@ -649,17 +775,8 @@ fn gather_game(args: &BundleArgs) -> Result<Gathered> {
         .iter()
         .map(|(at, from)| (normalize(Path::new(at)), root.join(from)))
         .collect();
-    if !mounts.contains_key("engine/schemas") && !root.join("engine/schemas").is_dir() {
-        if let Some(dir) = engine_schemas() {
-            crate::output::say!(
-                "no engine/schemas in the game: packing the engine's, from {}",
-                dir.display()
-            );
-            mounts.insert("engine/schemas".into(), dir);
-        }
-    }
     // bundle.toml's list, else the project manifest's (ADR 0114), else the
-    // game-repo layout, as bundle paths
+    // game-repo layout
     let manifest_schemas: Option<Vec<String>> = (!project.schemas.is_empty()).then(|| {
         project
             .schemas
@@ -674,9 +791,22 @@ fn gather_game(args: &BundleArgs) -> Result<Gathered> {
     .into_iter()
     .map(|s| normalize(Path::new(&s)))
     .collect();
+    // ... as bundle paths: a layer outside the game is packed and listed
+    // where its mount puts it (#1521)
+    let listed = place_outside_layers(root, listed, &mut mounts)?;
+    if !mounts.contains_key("engine/schemas") && !root.join("engine/schemas").is_dir() {
+        if let Some(dir) = engine_schemas() {
+            crate::output::say!(
+                "no engine/schemas in the game: packing the engine's, from {}",
+                dir.display()
+            );
+            mounts.insert("engine/schemas".into(), dir);
+        }
+    }
     // An engine schema directory brings its packages' schemas (#1332): each
-    // is packed beside it, where the engine's tree keeps it, and listed after it
-    let brought = mount_package_schemas(root, &listed, &mut mounts);
+    // is packed beside it, where the engine's tree keeps it, and listed
+    // after it; only those `[packages]` lets in (#1529)
+    let packages = mount_package_schemas(root, &listed, &mut mounts, project.packages.as_ref())?;
 
     let paths = collect(root, &rules, &mounts)?;
     let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
@@ -716,9 +846,9 @@ fn gather_game(args: &BundleArgs) -> Result<Gathered> {
     // the directories that were packed
     let mut schemas: Vec<String> = Vec::new();
     for dir in listed {
-        let packages = brought.get(&dir).cloned().unwrap_or_default();
-        for dir in std::iter::once(dir).chain(packages) {
-            if !schemas.contains(&dir) {
+        let brings = packages.brought.get(&dir).cloned().unwrap_or_default();
+        for dir in std::iter::once(dir).chain(brings) {
+            if !schemas.contains(&dir) && !packages.left_out.contains(&dir) {
                 schemas.push(dir);
             }
         }
@@ -733,6 +863,7 @@ fn gather_game(args: &BundleArgs) -> Result<Gathered> {
         rules,
         out_dir: args.out_dir.clone().unwrap_or_else(|| root.join("dist")),
         main_only: BTreeSet::new(),
+        packages: packages.in_use,
     })
 }
 
@@ -818,9 +949,11 @@ fn gather_scene(args: &BundleArgs) -> Result<Gathered> {
     paths.insert(scene.clone(), scene_path.to_path_buf());
 
     // The schemas the scene resolves by, at their place in the project
-    let dirs = flint_core::project::schema_dirs(Some(scene_path), &[] as &[&str])
-        .map_err(|e| anyhow::anyhow!("{e}"))?
-        .dirs;
+    // (only the packages its `[packages]` lets in, #1529)
+    let resolved = flint_core::project::schema_dirs(Some(scene_path), &[] as &[&str])
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let dirs = resolved.dirs;
+    let mut in_use = resolved.packages;
     let mut mounts: BTreeMap<String, PathBuf> = BTreeMap::new();
     let mut schemas = Vec::new();
     // Each engine directory's packages (#1332): their directories on the
@@ -842,9 +975,14 @@ fn gather_scene(args: &BundleArgs) -> Result<Gathered> {
                         same_dir(&root.join(from), dir).then(|| normalize(Path::new(at)))
                     })
                 });
-                let at = mounted.unwrap_or_else(|| match mounts.contains_key("engine/schemas") {
-                    false => "engine/schemas".into(),
-                    true => format!("external/{}", mounts.len()),
+                // A layer inside a folder packed already goes inside it
+                // (#1521: grass's `with/terrain`, inside grass's schemas)
+                let inside = || inside_a_mount(&std::fs::canonicalize(dir).ok()?, &mounts);
+                let at = mounted.or_else(inside).unwrap_or_else(|| {
+                    match mounts.contains_key("engine/schemas") {
+                        false => "engine/schemas".into(),
+                        true => format!("external/{}", mounts.len()),
+                    }
                 });
                 mounts.insert(at.clone(), dir.clone());
                 at
@@ -867,10 +1005,16 @@ fn gather_scene(args: &BundleArgs) -> Result<Gathered> {
                 "{scene} resolves no schemas: packing the engine's, from {}",
                 dir.display()
             );
+            in_use = flint_core::project::packages_in_use(
+                project.packages.as_ref(),
+                std::slice::from_ref(&dir),
+            )
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
             let packages = flint_core::project::package_schema_dirs(&dir);
             let at = "engine/schemas".to_string();
             let brought = packages
                 .into_iter()
+                .filter(|(package, _)| in_use.as_ref().is_none_or(|u| u.is_on(package)))
                 .map(|(package, from)| (package_key(&at, &package), from));
             for (at, dir) in std::iter::once((at.clone(), dir)).chain(brought) {
                 for rel in files_under(&dir)? {
@@ -1003,7 +1147,7 @@ fn gather_scene(args: &BundleArgs) -> Result<Gathered> {
         if grew {
             continue;
         }
-        let report = check_packed(&files, &schemas);
+        let report = check_packed(&files, &schemas, in_use.as_ref());
         for d in report.diagnostics.iter().filter(|d| d.is_error()) {
             let found = d.tried.iter().find_map(|tried| {
                 let key = normalize(tried);
@@ -1054,6 +1198,7 @@ fn gather_scene(args: &BundleArgs) -> Result<Gathered> {
         rules,
         out_dir,
         main_only,
+        packages: in_use,
     })
 }
 
@@ -1153,10 +1298,11 @@ fn write(gathered: Gathered, list: bool, dry_run: bool) -> Result<Packed> {
         rules,
         out_dir,
         main_only,
+        packages,
     } = gathered;
     // Check before writing: a bundle with a hole in it fails here. The
     // checks are `flint check`'s, over the packed files (#687).
-    let report = check_packed(&files, &schemas);
+    let report = check_packed(&files, &schemas, packages.as_ref());
     for warning in report.diagnostics.iter().filter(|d| !d.is_error()) {
         eprintln!("warning: {}", warning.one_line());
     }
@@ -1167,15 +1313,27 @@ fn write(gathered: Gathered, list: bool, dry_run: bool) -> Result<Packed> {
             .filter(|d| d.is_error())
             .cloned()
             .collect();
-        let mut msg = format!(
-            "{} unresolved reference(s); nothing written:\n",
-            errors.len()
-        );
+        let mut msg = format!("{} problem(s); nothing written:\n", errors.len());
+        let unlisted = errors
+            .iter()
+            .filter(|d| d.code == flint_core::diagnostic::codes::UNLISTED_PACKAGE)
+            .count();
+        let missing = errors.len() > unlisted;
+        let unlisted = unlisted > 0;
         msg.push_str(&check::text(&check::Report {
             diagnostics: errors,
             ..report
         }));
-        msg.push_str("Pack the missing files, or leave the file that names them out with `exclude` in bundle.toml.");
+        if missing {
+            msg.push_str("Pack the missing files, or leave the file that names them out with `exclude` in bundle.toml.");
+        }
+        if unlisted {
+            if missing {
+                msg.push('\n');
+            }
+            // #1529: the bundle packs only the packages flint.toml lists
+            msg.push_str("Add each package line a hint names under [packages] in flint.toml: the bundle packs only the packages listed there.");
+        }
         bail!(msg);
     }
     let mut files = files;
@@ -1261,6 +1419,7 @@ fn write(gathered: Gathered, list: bool, dry_run: bool) -> Result<Packed> {
             .collect(),
         out_dir: out_dir.clone(),
         allowed: report.allowed,
+        packages: packages.map(|u| u.on),
     };
     if dry_run {
         crate::output::say!("(dry run: nothing written)");
@@ -1348,7 +1507,7 @@ mod tests {
         schemas: &[&str],
     ) -> Vec<(String, &'static str, String)> {
         let schemas: Vec<String> = schemas.iter().map(|s| s.to_string()).collect();
-        check_packed(files, &schemas)
+        check_packed(files, &schemas, None)
             .diagnostics
             .into_iter()
             .filter(|d| d.is_error())
@@ -1531,7 +1690,7 @@ mod tests {
             ),
             ("levels/a.scene.toml", "[scene]\nname = \"a\"\n"),
         ]);
-        let report = check_packed(&files, &[]);
+        let report = check_packed(&files, &[], None);
         assert!(!report.has_errors(), "{:?}", report.diagnostics);
         let said: Vec<_> = report
             .diagnostics
@@ -1743,5 +1902,304 @@ mod tests {
         ]);
         let e = pack_guarded_modules(&mut files).unwrap_err().to_string();
         assert!(e.contains("styles/spin.guarded.wgsl"), "{e}");
+    }
+
+    /// A game beside this checkout, as `flint init --engine path` writes
+    /// one: `flint.toml` names the engine's schemas by path, `bundle.toml`
+    /// mounts them at `engine/schemas`, and `[packages]` holds `packages`
+    /// (no table at all for `None`). Its one scene holds `entities`.
+    fn package_game(name: &str, packages: Option<&str>, entities: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("flint-1529-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("scenes")).unwrap();
+        std::fs::create_dir_all(dir.join("schemas/components")).unwrap();
+        // `CARGO_MANIFEST_DIR` is absolute: `normalize` folds its `..`
+        let engine = normalize(&engine_schemas().unwrap());
+        let table = packages.map_or(String::new(), |lines| format!("\n[packages]\n{lines}"));
+        std::fs::write(
+            dir.join("flint.toml"),
+            format!(
+                "[project]\nid = \"{name}\"\nschemas = [\"{engine}\", \"schemas\"]\n\
+                 scene = \"scenes/main.scene.toml\"\n{table}"
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("bundle.toml"),
+            format!(
+                "schemas = [\"engine/schemas\", \"schemas\"]\n\n[mount]\n\"engine/schemas\" = \"{engine}\"\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("scenes/main.scene.toml"),
+            format!("[scene]\nname = \"{name}\"\n\n[entities.box]\ntransform = {{}}\n{entities}"),
+        )
+        .unwrap();
+        dir
+    }
+
+    fn args(game: &Path) -> BundleArgs {
+        BundleArgs {
+            game: game.to_path_buf(),
+            out_dir: Some(game.join("dist")),
+            scene: None,
+            name: None,
+            list: false,
+            dry_run: true,
+        }
+    }
+
+    const OAKS: &str =
+        "\n[wooze]\namplitude = 0.5\n\n[entities.oak]\nliving_prop = { lineage_seed = 3 }\n\n\
+                        [entities.elm]\nliving_prop = { lineage_seed = 4 }\n";
+    const ANIMATION: &str = "engine/packages/animation/schemas";
+    // A standard package (#1619): in unless a list says `audio = false`
+    const AUDIO: &str = "engine/packages/audio/schemas";
+    const CONTOUR: &str = "engine/packages/contour/schemas";
+    const KUWAHARA: &str = "engine/packages/kuwahara/schemas";
+    const FLIPBOOK: &str = "engine/packages/flipbook/schemas";
+    // A standard package (#1742): in unless a list says `grass = false`
+    const GRASS: &str = "engine/packages/grass/schemas";
+    const PANELS: &str = "engine/packages/panels/schemas";
+    // A standard package (#1741): in unless a list says `ocean = false`
+    const OCEAN: &str = "engine/packages/ocean/schemas";
+    const RIG: &str = "engine/packages/rig/schemas";
+    // A standard package (#1665): in unless a list says `sprite = false`
+    const SPRITE: &str = "engine/packages/sprite/schemas";
+    const LIVING: &str = "engine/packages/living/schemas";
+    const MUSIC: &str = "engine/packages/music/schemas";
+    const TERRAIN: &str = "engine/packages/terrain/schemas";
+    const VEHICLE: &str = "engine/packages/vehicle/schemas";
+    // A standard package (#1973): in unless a list says `watercolor = false`
+    const WATERCOLOR: &str = "engine/packages/watercolor/schemas";
+    // A standard package (#1980): in unless a list says `pencil = false`
+    const PENCIL: &str = "engine/packages/pencil/schemas";
+    // A standard package (#1982): in unless a list says `ascii = false`
+    const ASCII: &str = "engine/packages/ascii/schemas";
+    /// A standard package's: in unless a list sets it `false` (#1622)
+    const PARTICLES: &str = "engine/packages/particles/schemas";
+    // A standard package (#1617): in unless a list says `physics = false`
+    const PHYSICS: &str = "engine/packages/physics/schemas";
+    // A standard package (#1618): in unless a list says `first-person = false`
+    const FIRST_PERSON: &str = "engine/packages/first-person/schemas";
+
+    fn packed_under(gathered: &Gathered, dir: &str) -> bool {
+        gathered
+            .files
+            .keys()
+            .any(|k| k.starts_with(&format!("{dir}/")))
+    }
+
+    /// #1529's first box: with `[packages]`, only the listed packages'
+    /// schema folders are mounted and listed, for a game and for one scene.
+    #[test]
+    fn a_bundle_packs_only_the_packages_flint_toml_lists() {
+        let listed = package_game("listed", Some("living = \"*\"\n"), "");
+        let gathered = gather_game(&args(&listed)).unwrap();
+        // Animation, flipbook (#1620), particles (#1622), physics (#1617), rig
+        // (#1621), terrain (#1623), first person (#1618), panels (#1739),
+        // ocean (#1741) and sprite (#1665) are standard: in unless set false
+        assert_eq!(
+            gathered.schemas,
+            [
+                "engine/schemas",
+                ANIMATION,
+                ASCII,
+                AUDIO,
+                CONTOUR,
+                FIRST_PERSON,
+                FLIPBOOK,
+                GRASS,
+                KUWAHARA,
+                LIVING,
+                OCEAN,
+                PANELS,
+                PARTICLES,
+                PENCIL,
+                PHYSICS,
+                RIG,
+                SPRITE,
+                TERRAIN,
+                WATERCOLOR
+            ]
+        );
+        assert!(packed_under(&gathered, LIVING));
+        assert!(!packed_under(&gathered, MUSIC), "music isn't listed");
+        assert!(gathered.packages.as_ref().unwrap().is_on("living"));
+
+        // An empty table: the feature packages are all out, the standard
+        // ones with schemas (animation, first person, flipbook, panels,
+        // particles, physics, rig, sprite, terrain) in
+        let game = package_game("none_listed", Some(""), "");
+        let gathered = gather_game(&args(&game)).unwrap();
+        assert_eq!(
+            gathered.schemas,
+            [
+                "engine/schemas",
+                ANIMATION,
+                ASCII,
+                AUDIO,
+                CONTOUR,
+                FIRST_PERSON,
+                FLIPBOOK,
+                GRASS,
+                KUWAHARA,
+                OCEAN,
+                PANELS,
+                PARTICLES,
+                PENCIL,
+                PHYSICS,
+                RIG,
+                SPRITE,
+                TERRAIN,
+                WATERCOLOR
+            ]
+        );
+        assert!(!gathered.files.keys().any(|k| {
+            k.starts_with("engine/packages/")
+                && !k.starts_with(&format!("{ANIMATION}/"))
+                && !k.starts_with(&format!("{AUDIO}/"))
+                && !k.starts_with(&format!("{CONTOUR}/"))
+                && !k.starts_with(&format!("{KUWAHARA}/"))
+                && !k.starts_with(&format!("{FIRST_PERSON}/"))
+                && !k.starts_with(&format!("{FLIPBOOK}/"))
+                && !k.starts_with(&format!("{GRASS}/"))
+                && !k.starts_with(&format!("{OCEAN}/"))
+                && !k.starts_with(&format!("{PANELS}/"))
+                && !k.starts_with(&format!("{RIG}/"))
+                && !k.starts_with(&format!("{SPRITE}/"))
+                && !k.starts_with(&format!("{PARTICLES}/"))
+                && !k.starts_with(&format!("{PHYSICS}/"))
+                && !k.starts_with(&format!("{TERRAIN}/"))
+                && !k.starts_with(&format!("{WATERCOLOR}/"))
+                && !k.starts_with(&format!("{PENCIL}/"))
+                && !k.starts_with(&format!("{ASCII}/"))
+        }));
+
+        // A scene packed alone reads the same list
+        let mut one = args(&game);
+        one.game = game.join("scenes/main.scene.toml");
+        let gathered = gather_scene(&one).unwrap();
+        let feature = |k: &String| {
+            k.contains("packages/")
+                && !k.contains("packages/animation/")
+                && !k.contains("packages/audio/")
+                && !k.contains("packages/contour/")
+                && !k.contains("packages/kuwahara/")
+                && !k.contains("packages/first-person/")
+                && !k.contains("packages/flipbook/")
+                && !k.contains("packages/grass/")
+                && !k.contains("packages/ocean/")
+                && !k.contains("packages/panels/")
+                && !k.contains("packages/rig/")
+                && !k.contains("packages/sprite/")
+                && !k.contains("packages/particles/")
+                && !k.contains("packages/physics/")
+                && !k.contains("packages/terrain/")
+                && !k.contains("packages/watercolor/")
+                && !k.contains("packages/pencil/")
+                && !k.contains("packages/ascii/")
+        };
+        assert!(!gathered.files.keys().any(feature));
+        assert!(!gathered.schemas.iter().any(feature));
+        let _ = std::fs::remove_dir_all(&listed);
+        let _ = std::fs::remove_dir_all(&game);
+    }
+
+    /// #1529's second box: a packed scene that uses a left-out package is
+    /// refused, naming the line to add, as `flint check` names it.
+    #[test]
+    fn a_bundle_refuses_a_scene_of_a_left_out_package_naming_the_line() {
+        let game = package_game("left_out", Some(""), OAKS);
+        let e = write(gather_game(&args(&game)).unwrap(), false, true)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(e.contains("error[unlisted-package]"), "{e}");
+        assert!(e.contains("component `living_prop`"), "{e}");
+        assert!(e.contains("(1 other entity too)"), "said once: {e}");
+        assert!(e.contains("[wooze]"), "{e}");
+        assert!(e.contains("add `living = \"*\"` under [packages]"), "{e}");
+        assert!(e.contains("Add each package line"), "{e}");
+        assert!(
+            !e.contains("Pack the missing files"),
+            "nothing is missing: {e}"
+        );
+
+        // One scene alone is refused the same way
+        let mut one = args(&game);
+        one.game = game.join("scenes/main.scene.toml");
+        let e = write(gather_scene(&one).unwrap(), false, true)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(e.contains("add `living = \"*\"` under [packages]"), "{e}");
+
+        // Listed, it packs
+        let game = package_game("left_out", Some("living = \"*\"\n"), OAKS);
+        write(gather_game(&args(&game)).unwrap(), false, true).unwrap();
+        let _ = std::fs::remove_dir_all(&game);
+    }
+
+    /// A mistake in the list refuses the bundle as it refuses every command.
+    #[test]
+    fn a_bad_packages_line_refuses_the_bundle() {
+        let game = package_game("bad_line", Some("livng = \"*\"\n"), "");
+        let e = gather_game(&args(&game)).err().unwrap().to_string();
+        assert!(e.contains("packages.livng"), "{e}");
+        assert!(e.contains("living"), "did you mean: {e}");
+        let _ = std::fs::remove_dir_all(&game);
+    }
+
+    /// #1529's third box: with no `[packages]` every package is in, so the
+    /// bundle is the one a list naming every package makes, file for file,
+    /// and lists every package's schemas as before.
+    #[test]
+    fn with_no_packages_table_a_bundle_packs_every_package() {
+        let all = "living = \"*\"\nmusic = \"*\"\nrhythm = \"*\"\nai = \"*\"\nvehicle = \"*\"\n";
+        let no_table = package_game("no_table", None, OAKS);
+        let every = package_game("every", Some(all), OAKS);
+        let none = gather_game(&args(&no_table)).unwrap();
+        let listed = gather_game(&args(&every)).unwrap();
+        assert_eq!(
+            none.schemas,
+            [
+                "engine/schemas",
+                ANIMATION,
+                ASCII,
+                AUDIO,
+                CONTOUR,
+                FIRST_PERSON,
+                FLIPBOOK,
+                GRASS,
+                KUWAHARA,
+                LIVING,
+                MUSIC,
+                OCEAN,
+                PANELS,
+                PARTICLES,
+                PENCIL,
+                PHYSICS,
+                RIG,
+                SPRITE,
+                TERRAIN,
+                VEHICLE,
+                WATERCOLOR
+            ]
+        );
+        assert_eq!(none.schemas, listed.schemas);
+        assert!(none.packages.is_none());
+        let engine_files = |g: &Gathered| -> BTreeMap<String, Vec<u8>> {
+            g.files
+                .iter()
+                .filter(|(k, _)| k.starts_with("engine/"))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect()
+        };
+        assert_eq!(engine_files(&none), engine_files(&listed));
+        write(none, false, true).unwrap();
+        let _ = std::fs::remove_dir_all(&no_table);
+        let _ = std::fs::remove_dir_all(&every);
     }
 }

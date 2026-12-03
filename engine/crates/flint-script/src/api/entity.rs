@@ -196,7 +196,7 @@ pub(crate) fn register(api: &mut ScriptApi) {
 
     m.func(
         "set_position",
-        "Move the entity to a position in its parent's space.",
+        "Move the entity to a position in its parent's space; a dynamic body is moved there at the next physics step, keeping its velocity.",
     )
     .arg("id", Entity)
     .arg("x", Num)
@@ -209,20 +209,28 @@ pub(crate) fn register(api: &mut ScriptApi) {
         Ok(())
     });
 
-    m.func("get_rotation", "The entity's Euler rotation, degrees.")
-        .arg("id", Entity)
-        .returns(Map, "#{x, y, z}; empty when it has no transform")
-        .run(|call, (id,)| {
-            let world = call.world()?;
-            Ok(world
-                .get_transform(id)
-                .map(|t| xyz(t.rotation))
-                .unwrap_or_default())
-        });
+    // #1764: physics writes a moving body's pose as rotation_quat, so reading
+    // `rotation` alone gave the scene's angles for a body lying on its side.
+    m.func(
+        "get_rotation",
+        "The rotation the entity renders with, as Euler degrees.",
+    )
+    .arg("id", Entity)
+    .returns(
+        Map,
+        "#{x, y, z}: rotation_quat converted (x, z in -180..180, y in -90..90), else rotation as written; empty when it has no transform",
+    )
+    .run(|call, (id,)| {
+        let world = call.world()?;
+        Ok(world
+            .get_transform(id)
+            .map(|t| xyz(t.effective_euler_deg()))
+            .unwrap_or_default())
+    });
 
     m.func(
         "set_rotation",
-        "Set the entity's Euler rotation in degrees, dropping any quaternion.",
+        "Set the entity's Euler rotation in degrees, dropping any quaternion; a dynamic body is turned at the next physics step.",
     )
     .arg("id", Entity)
     .arg("x", Num)
@@ -466,6 +474,25 @@ pub(crate) fn register(api: &mut ScriptApi) {
             .unwrap_or_default())
     });
 
+    // #1683: a body physics moves is drawn between its last two steps, a
+    // little behind its stepped pose; a label over it reads this one
+    m.func(
+        "get_drawn_position",
+        "Where the frame draws the entity: a moving body between its last two physics steps.",
+    )
+    .arg("id", Entity)
+    .returns(
+        Map,
+        "#{x, y, z}, get_world_position's for what physics doesn't move; empty when it has no transform",
+    )
+    .run(|call, (id,)| {
+        Ok(call
+            .world()?
+            .drawn_position(id)
+            .map(xyz)
+            .unwrap_or_default())
+    });
+
     // ── Materials ──
     m.func(
         "set_material_color",
@@ -592,21 +619,8 @@ pub(crate) fn register(api: &mut ScriptApi) {
         .returns(Num, "0 when it has none")
         .run(|call, (id,)| Ok(call.world()?.view(id, comp::JOINT).f64("motor_target", 0.0)));
 
-    m.func(
-        "get_joint_position",
-        "The simulated joint coordinate from its rest pose: hinge degrees or prismatic metres.",
-    )
-    .arg("id", Entity)
-    .returns(
-        Num,
-        "the coordinate, or () when there is no physics or no such joint",
-    )
-    .run(
-        |call, (id,)| match call.physics().and_then(|p| p.joint_position(id)) {
-            Some(v) => Dynamic::from(v as f64),
-            None => Dynamic::UNIT,
-        },
-    );
+    // `get_joint_position` is the physics package's (`physics`, #1617):
+    // it asks the simulation
 
     // ── Interactables ──
     m.func(
@@ -618,7 +632,8 @@ pub(crate) fn register(api: &mut ScriptApi) {
         "#{entity, prompt_text, interaction_type, distance}, or () when none is in range",
     )
     .run(|call, ()| {
-        Ok(match crate::engine::find_nearest_interactable(call.world()?) {
+        let player = call.ctx_ref().player;
+        Ok(match crate::engine::find_nearest_interactable(call.world()?, player) {
             Some(nearest) => {
                 let mut map = rhai::Map::new();
                 map.insert(
