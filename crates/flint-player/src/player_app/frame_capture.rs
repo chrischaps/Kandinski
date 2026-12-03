@@ -4,7 +4,8 @@
 //! of the frame and every pass's image (#1084, #1085), with the player's side
 //! added (the frame history around it, the HUD pass, the scene, the game
 //! time, why it was taken) and the replay inputs ADR 0126 decision 4 names
-//! (`replay/world.toml`, `inputs.json`, `skinning.bin`, `particles.bin`, the
+//! (`replay/world.toml`, `inputs.json`, `skinning.bin`, each render feature's
+//! files such as `particles/particles.bin`, the
 //! assets by hash).
 //!
 //! **One frame, never waited on.** A request waits until no capture is in
@@ -123,7 +124,6 @@ struct Job {
     replay: ReplayStateCapture,
     description: FrameDescription,
     inputs: FrameInputsState,
-    particles: flint_render::frame_replay::ParticlesState,
     world_toml: String,
     /// The scene's path, to hash.
     scene_path: PathBuf,
@@ -330,7 +330,6 @@ impl<'a> Targets<'a> {
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) struct FrameFacts<'a> {
     pub world: &'a flint_ecs::FlintWorld,
-    pub particles: Option<&'a flint_particles::ParticleSync>,
     pub scene_path: &'a str,
     pub project: &'a flint_core::project::Project,
     /// The history's number for the frame under way, when it records.
@@ -448,10 +447,6 @@ impl FrameCaptures {
         let world = facts.world;
         let world_toml = flint_scene::save_scene_string(world, scene_stem(facts.scene_path))
             .unwrap_or_else(|e| format!("# the world couldn't be written as a scene: {e}\n"));
-        let particles = facts
-            .particles
-            .map(|p| flint_render::frame_replay::ParticlesState::of(p, world))
-            .unwrap_or_default();
         let fresh_only = flint_render::frame_replay::fresh_only(renderer, world);
         let job = Job {
             dir: dir.clone(),
@@ -460,8 +455,6 @@ impl FrameCaptures {
             replay,
             description,
             inputs: armed.inputs.unwrap_or_default(),
-
-            particles,
             world_toml,
             scene_path: PathBuf::from(facts.scene_path),
             assets: flint_render::frame_replay::assets_named(world),
@@ -511,6 +504,9 @@ impl FrameCaptures {
             .gpu_timer_mut()
             .and_then(|t| t.recorded().first().cloned());
         let timer_on = renderer.gpu_timing();
+        // What the timer's window said of the timestamps before the timer
+        // goes off below (#1410): one frame can't judge them itself
+        let timestamps = renderer.gpu_timestamps();
         if timings.is_none() && timer_on && flight.waited < TIMING_WAIT_FRAMES {
             flight.waited += 1;
             return true;
@@ -524,7 +520,7 @@ impl FrameCaptures {
         }
         let job = &mut flight.job;
         match &timings {
-            Some(t) => job.description.lay_gpu_times(t),
+            Some(t) => job.description.lay_gpu_times(t, timestamps),
             None if timer_on => job.description.notes.push(format!(
                 "the frame's GPU times didn't arrive within {TIMING_WAIT_FRAMES} frames"
             )),
@@ -846,7 +842,7 @@ impl super::PlayerApp {
                 captures.request(Trigger::Hitch(Box::new(hitch_description(h))));
             }
         }
-        captures.times_due(self.core.clock.total_time);
+        captures.times_due(self.core.run_time());
     }
 
     /// The debug key (`key`, the chord it is on) or an input script's
@@ -926,7 +922,6 @@ fn write(job: Job) -> Result<Written, String> {
         replay,
         mut description,
         inputs,
-        particles,
         world_toml,
         scene_path,
         assets,
@@ -948,13 +943,14 @@ fn write(job: Job) -> Result<Written, String> {
         // The manifest's `camera` is the frame's (#1176)
         camera: None,
         renderer,
-        particles: particles.emitters,
+        // A capture's before #1738 only: the particles' are their feature's
+        // section and file now
+        particles: Vec::new(),
     };
     let files = flint_render::frame_capture::ReplayFiles {
         world_toml: &world_toml,
         inputs: &inputs,
         skinning: &palettes.bytes,
-        particles: &particles.bytes,
         history: &palettes.history,
     };
     flint_render::frame_capture::write_replay(&dir, &files)

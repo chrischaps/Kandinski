@@ -1,0 +1,206 @@
+//! A terrain made from its recipe, rebaked when the recipe is saved (#1697).
+//!
+//! The subsystem keeps a [`SpecWatch`] for each recipe the scene's terrains
+//! name: one for a terrain of its own, one for a range's every tile (#1888),
+//! which a save rebuilds together. At `Stage::PreScripts` it asks
+//! `flint_core::file_watch` about the spec every [`POLL_FRAMES`] frames (the
+//! player's watcher thread answers, so a look never waits on the disk,
+//! #633), and on a change reads and bakes it on a thread of its own: the
+//! cache answers at once when nothing the bake reads changed (a texture,
+//! the grass), and a real bake doesn't stall the frames. When the thread is
+//! done each terrain is built again from its component over the new recipe
+//! ([`made_from`], [`build_terrain`]): chunks, material, its tile of the
+//! scene's ground in the run's resources (its grass the grass package's,
+//! which grows again on the new ground, #1742), the `terrain` module's
+//! heights, and the kernel's `Surfaces` put in again, which the physics
+//! package takes at `Stage::Scripts` the same frame and makes the
+//! heightfields of. A spec that no longer reads keeps the terrains as they
+//! were, with a warning.
+
+use crate::player::TerrainGround;
+use crate::scene::build_terrain;
+use crate::source::{self, made_from, Recipe, SpecSource};
+use flint_core::components as comp;
+use flint_core::file_watch::{self, Stamp};
+use flint_core::EntityId;
+use flint_package::bind::SceneGround;
+use flint_package::surfaces::{SurfaceGrid, Surfaces};
+use flint_package::{SceneCtx, StageCtx};
+use std::path::{Path, PathBuf};
+use std::thread::JoinHandle;
+
+/// Frames between two looks at the spec: a quarter second at 60 Hz.
+pub const POLL_FRAMES: u32 = 15;
+
+/// A recipe the scene's terrains are made from, and a bake under way.
+pub struct SpecWatch {
+    /// The terrains made from it, entity and name: one, or a range's tiles.
+    terrains: Vec<(EntityId, String)>,
+    path: PathBuf,
+    stamp: Option<Stamp>,
+    frames: u32,
+    job: Option<JoinHandle<Result<Recipe, String>>>,
+}
+
+impl SpecWatch {
+    /// A watch for each recipe the binder made the scene's terrains from,
+    /// when the player watches files (not under `--no-hot-reload`).
+    pub fn all(ctx: &SceneCtx) -> Vec<Self> {
+        if file_watch::mode() == file_watch::Mode::Off {
+            return Vec::new();
+        }
+        let Some(ground) = ctx.resources.get::<SceneGround>() else {
+            return Vec::new();
+        };
+        let scene_dir = Path::new(ctx.scene_path).parent().unwrap_or(Path::new(""));
+        let mut watches: Vec<Self> = Vec::new();
+        for tile in &ground.tiles {
+            let view = ctx.world.view(tile.entity, comp::TERRAIN);
+            let Some(Ok(path)) = source::spec_path(&view, ctx.project, scene_dir) else {
+                continue;
+            };
+            let terrain = (tile.entity, tile.name.clone());
+            match watches.iter_mut().find(|w| w.path == path) {
+                Some(watch) => watch.terrains.push(terrain),
+                None => watches.push(Self {
+                    terrains: vec![terrain],
+                    stamp: file_watch::stamp(&path),
+                    path,
+                    frames: 0,
+                    job: None,
+                }),
+            }
+        }
+        watches
+    }
+
+    /// The terrains made from it.
+    pub fn entities(&self) -> impl Iterator<Item = EntityId> + '_ {
+        self.terrains.iter().map(|(id, _)| *id)
+    }
+
+    /// One frame's look: a finished bake built in (handing back the recipe
+    /// it was built from, so the live reread takes it as its base), else
+    /// (every [`POLL_FRAMES`]) a changed spec sent to be baked.
+    pub fn poll(&mut self, ctx: &mut StageCtx) -> Option<SpecSource> {
+        if self.job.as_ref().is_some_and(|job| job.is_finished()) {
+            let job = self.job.take().expect("checked above");
+            let result = job
+                .join()
+                .unwrap_or_else(|_| Err("the bake panicked".to_string()));
+            return self.build(result, ctx);
+        }
+        self.frames = self.frames.wrapping_add(1);
+        if self.job.is_some() || self.frames % POLL_FRAMES != 0 {
+            return None;
+        }
+        let now = file_watch::stamp(&self.path);
+        if now == self.stamp || now.is_none() {
+            return None;
+        }
+        self.stamp = now;
+        // A range's tiles bake at one seed: the first one's
+        let seed = ctx
+            .world
+            .view(self.terrains[0].0, comp::TERRAIN)
+            .opt_i64("seed")
+            .map(|s| s as u64);
+        let disk = source::cache_dir(ctx.project, scene_dir(ctx.scene_path));
+        let path = self.path.clone();
+        tracing::info!(
+            target: "player",
+            "[terrain] {} saved: baking it again",
+            flint_core::project::shown(&path)
+        );
+        self.job = Some(std::thread::spawn(move || {
+            Recipe::bake(&path, seed, disk.as_deref())
+        }));
+        None
+    }
+
+    /// The terrains built again from the new recipe (which it hands back),
+    /// or left as they were.
+    fn build(&self, result: Result<Recipe, String>, ctx: &mut StageCtx) -> Option<SpecSource> {
+        let shown = flint_core::project::shown(&self.path);
+        let recipe = match result {
+            Ok(recipe) => recipe,
+            Err(e) => {
+                tracing::warn!("[terrain] {shown}: {e}; the terrain stays as it was");
+                return None;
+            }
+        };
+        let source = recipe.source.clone();
+        for issue in &recipe.source.issues {
+            tracing::warn!("[terrain] {shown}: {issue}");
+        }
+        let words = recipe.words();
+        let scene_dir = scene_dir(ctx.scene_path);
+        // Every terrain made first, so a recipe that no longer cuts leaves
+        // them all as they were
+        let mut made = Vec::with_capacity(self.terrains.len());
+        for (entity, _) in &self.terrains {
+            let view = ctx.world.view(*entity, comp::TERRAIN);
+            match made_from(&view, Some(recipe.clone()), ctx.project, scene_dir) {
+                Ok(terrain) => made.push(terrain),
+                Err(e) => {
+                    tracing::warn!("[terrain] {shown}: {e}; the terrain stays as it was");
+                    return None;
+                }
+            }
+        }
+        let (Some(renderer), Some((device, queue))) = (ctx.renderer.as_deref_mut(), ctx.gpu) else {
+            return None;
+        };
+        let mut gone = Vec::new();
+        let mut grids = Vec::new();
+        let mut ground = ctx
+            .resources
+            .get::<SceneGround>()
+            .cloned()
+            .unwrap_or(SceneGround { tiles: Vec::new() });
+        for ((entity, name), made) in self.terrains.iter().zip(made) {
+            // What grows on it, again (#1825): the old placements despawned
+            // (their bodies with them, below), the new ones spawned, whose
+            // models the player loads this frame as any spawn's and whose
+            // bodies physics makes at its next sync
+            for id in crate::scatter::scattered_children(ctx.world, *entity, name) {
+                gone.extend(ctx.world.despawn(id).unwrap_or_default());
+            }
+            let report = crate::scene::scatter(ctx.world, *entity, name, &made, scene_dir);
+            // Its far trees' cards again (#1892), from the renderer's scope;
+            // another terrain's stay
+            let scope = renderer.asset_scope();
+            crate::scene::impostors(
+                renderer,
+                device,
+                queue,
+                ctx.world,
+                *entity,
+                name,
+                &made,
+                report.as_ref().map(|r| &r.scattered),
+                &scope,
+            );
+            let loaded = build_terrain(renderer, device, queue, ctx.world, *entity, name, made);
+            let tile = loaded.ground();
+            grids.push(SurfaceGrid::of_ground(&tile));
+            ground.put(tile);
+            tracing::info!(target: "player", "[terrain] '{name}' rebuilt from {words}");
+        }
+        ctx.script
+            .set_module_state(TerrainGround::of(Some(&ground)));
+        // Beside what a streamed tile put there this frame (#1889)
+        let surfaces = ctx.resources.get_or_insert_with(Surfaces::default);
+        surfaces
+            .grids
+            .retain(|g| grids.iter().all(|n| n.entity != g.entity));
+        surfaces.grids.extend(grids);
+        surfaces.gone.extend(gone);
+        ctx.resources.insert(ground);
+        Some(source)
+    }
+}
+
+fn scene_dir(scene_path: &str) -> &Path {
+    Path::new(scene_path).parent().unwrap_or(Path::new(""))
+}

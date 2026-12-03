@@ -150,7 +150,8 @@ pub mod codes {
     /// project's `[packages]` leaves out (ADR 0136 decision 9, #1334).
     pub const UNLISTED_PACKAGE: &str = "unlisted-package";
     /// A package the project's `[packages]` lists that the running binary
-    /// was built without (#1335): `flint build` builds one with it.
+    /// was built without (#1335): `flint build` builds one with it. Also a
+    /// script's call of a function only such a package has (#1641).
     pub const UNBUILT_PACKAGE: &str = "unbuilt-package";
     /// A schema directory is missing, or a schema file does not read.
     pub const BAD_SCHEMAS: &str = "bad-schemas";
@@ -187,6 +188,14 @@ pub mod codes {
     /// range, not one of the choices, a required key missing (#718;
     /// `flint_procgen::validate_params`, keyed by the parameter's path).
     pub const SPEC_PARAM: &str = "spec-param";
+    /// A `.terrain.toml` a `terrain.spec` names does not parse (an error),
+    /// or has a key nothing reads (a warning) (#1697).
+    pub const BAD_TERRAIN_SPEC: &str = "bad-terrain-spec";
+    /// A key a component writes over the recipe it names, with another
+    /// value (#1697: a terrain's `width` beside its spec's `[geometry]
+    /// width`, or a `heightmap` that stands in for the bake). A warning:
+    /// the component's key wins, but two copies drift.
+    pub const OVERRIDES_SPEC: &str = "overrides-spec";
     /// A `.spline.toml` a scene names does not parse, or a `spline_mesh`
     /// profile is no polygon (#750). Placed by line and column.
     pub const BAD_SPLINE: &str = "bad-spline";
@@ -194,6 +203,10 @@ pub mod codes {
     /// a key it doesn't read, or a value that doesn't parse or resolve. At
     /// run time the emitter keeps its last good settings (or makes none).
     pub const BAD_EMITTER: &str = "bad-emitter";
+    /// A particle effect file (`*.particles.toml`) a scene can see, or a
+    /// folder holds, does not load (#1724): the loader skips it with one
+    /// warning, and a `particle_effect` naming it draws nothing.
+    pub const BAD_EFFECT: &str = "bad-effect";
 
     /// A game's Cargo workspace lacks a `[patch.crates-io]` line the engine
     /// it builds by path has (#982): cargo applies `[patch]` only from the
@@ -366,7 +379,7 @@ pub mod codes {
         (
             UNBUILT_PACKAGE,
             Severity::Error,
-            "flint.toml's [packages] lists a package this binary was built without",
+            "flint.toml's [packages] lists a package this binary was built without, or a script calls one of its functions",
         ),
         (
             BAD_SCHEMAS,
@@ -434,6 +447,16 @@ pub mod codes {
             "a procgen spec a scene names has a value its generator can't use (an error) or a key it ignores (a warning)",
         ),
         (
+            BAD_TERRAIN_SPEC,
+            Severity::Error,
+            "the .terrain.toml a terrain's spec names does not parse (an error) or has a key nothing reads (a warning)",
+        ),
+        (
+            OVERRIDES_SPEC,
+            Severity::Warning,
+            "a key a terrain writes over the recipe it names has another value there, or a heightmap or splat_map stands in for the bake's",
+        ),
+        (
             BAD_SPLINE,
             Severity::Error,
             "a spline file a scene names does not parse, or a spline_mesh profile is no polygon",
@@ -442,6 +465,11 @@ pub mod codes {
             BAD_EMITTER,
             Severity::Error,
             "an inline particle_emitter has a key it does not read or a value it cannot use",
+        ),
+        (
+            BAD_EFFECT,
+            Severity::Error,
+            "a particle effect file does not load: it is skipped, and a particle_effect naming it draws nothing",
         ),
         (
             MISSING_CARGO_PATCH,
@@ -1046,18 +1074,48 @@ mod tests {
         assert!(text.contains("tried = [\"models/whale.glb\"]"), "{text}");
     }
 
+    /// `codes::ALL` lists every code `codes` declares, each once, kebab-case
+    /// and with what it means. The declarations are read off this file, so a
+    /// new code needs no count bumped here: a pinned count went stale with
+    /// `bad-effect` (#1724) and nobody saw, as CI ran no unit test (#1404).
     #[test]
     fn every_code_is_listed_once() {
-        let mut seen = std::collections::HashSet::new();
+        let mut listed = std::collections::BTreeSet::new();
         for (code, _, what) in codes::ALL {
-            assert!(seen.insert(*code), "{code} is listed twice");
-            assert!(!what.is_empty());
+            assert!(listed.insert(*code), "{code} is listed twice");
+            assert!(!what.is_empty(), "{code} says nothing of what it means");
             assert!(
                 code.chars().all(|c| c.is_ascii_lowercase() || c == '-'),
                 "{code} is not kebab-case"
             );
         }
-        assert_eq!(seen.len(), 59);
+
+        // `pub const NAME: &str = "code";` between the module's brace and
+        // `ALL`; split on `pub const `, not lines, so rustfmt may wrap one.
+        let source = include_str!("diagnostic.rs");
+        let module = source.split_once("pub mod codes {").unwrap().1;
+        let module = module.split_once("pub const ALL").unwrap().0;
+        let declared: std::collections::BTreeSet<&str> = module
+            .split("pub const ")
+            .skip(1)
+            .map(|item| {
+                let item = item.split_once(';').unwrap().0;
+                assert!(item.contains(": &str"), "not a code: {item}");
+                let quoted = item.split_once('"').unwrap().1;
+                quoted.rsplit_once('"').unwrap().0
+            })
+            .collect();
+
+        let unlisted: Vec<_> = declared.difference(&listed).collect();
+        assert!(
+            unlisted.is_empty(),
+            "declared, not in codes::ALL: {unlisted:?}"
+        );
+        let undeclared: Vec<_> = listed.difference(&declared).collect();
+        assert!(
+            undeclared.is_empty(),
+            "in codes::ALL, not declared: {undeclared:?}"
+        );
     }
 
     /// A problem in a scene-level table names the table as its header is

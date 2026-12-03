@@ -36,7 +36,6 @@ pub mod rig;
 pub mod style_reader;
 pub mod sync;
 pub mod testing;
-pub mod tween;
 pub mod ui;
 
 pub use context::MusicClock;
@@ -44,11 +43,10 @@ pub use context::StateScope;
 pub use context::{CameraOverrides, FrameRequests, PostProcessOverrides};
 pub use context::{DrawCommand, DrawItem};
 use context::{InputSnapshot, ScriptCommand};
-pub use context::{SoundPlay, SoundRef};
 pub use engine::output::FnTime;
 use engine::ScriptEngine;
 pub use errors::{ScriptError, ScriptErrors};
-use flint_core::Result;
+use flint_core::{EntityId, Result};
 use flint_ecs::FlintWorld;
 use flint_runtime::{GameEvent, InputState, RuntimeSystem};
 pub use host::ScriptHost;
@@ -56,7 +54,6 @@ pub use module::{ModuleCommand, ScriptModule};
 pub use projector::{GroundField, Projector, ScreenPoint, View};
 pub use style_reader::{EntityStyle, StyleReader};
 use sync::ScriptSync;
-pub use tween::{FieldTweens, TWEEN_DONE};
 
 /// Top-level scripting system integrating engine, sync, and the game loop
 pub struct ScriptSystem {
@@ -137,6 +134,18 @@ impl ScriptSystem {
             .test
             .verdict
             .is_some()
+    }
+
+    /// Whether the script on `entity` may call the function `name`: a call
+    /// or the name as a string anywhere in it, function bodies and closures
+    /// included (its AST, so a comment doesn't count; an `import` doesn't
+    /// either). False for an entity with no script loaded. A playtest asks
+    /// whether a `--test-script` calls `test_pass()` (#1663). Once a load.
+    pub fn may_call(&self, entity: flint_core::EntityId, name: &str) -> bool {
+        self.engine
+            .scripts
+            .get(&entity)
+            .is_some_and(|script| engine::instance::may_call(&script.ast, name, false))
     }
 
     /// Which of the actions `names` the loaded scripts read: an action a
@@ -265,6 +274,7 @@ impl ScriptSystem {
             actions_just_pressed: snapshot_actions(input, false),
             actions_just_released: snapshot_actions_released(input),
             action_values: snapshot_action_values(input),
+            action_vec2s: snapshot_action_vec2s(input),
             any_just_pressed: input.any_just_pressed(),
             last_device: input.last_device().as_str().to_string(),
             gamepad_connected: input.gamepad_connected(),
@@ -297,15 +307,17 @@ impl ScriptSystem {
         self.pending_events = events.to_vec();
     }
 
-    /// Create an RAII guard that sets state_machine, persistent_store, and physics
-    /// pointers for the duration of a scope. All three are cleared on Drop.
+    /// Create an RAII guard that sets the state machine, the persistent
+    /// store and the run's resources (a package's module reads its state
+    /// there, physics' rays among them, #1617) for the duration of a scope.
+    /// All three are cleared on Drop.
     pub fn state_scope(
         &mut self,
         sm: &mut flint_runtime::GameStateMachine,
         store: &mut flint_runtime::PersistentStore,
-        physics: &flint_physics::PhysicsSystem,
+        resources: &flint_core::resources::Resources,
     ) -> StateScope {
-        StateScope::new(&self.engine.ctx, sm, store, physics)
+        StateScope::new(&self.engine.ctx, sm, store, resources)
     }
 
     /// Set transition state for script access
@@ -330,6 +342,13 @@ impl ScriptSystem {
     }
 
     /// Set camera position and direction for weapon aiming
+    /// Who the game is played as (`PlayerView::player`, ADR 0138, #1614):
+    /// what `on_interact` and `find_nearest_interactable` measure from.
+    /// `None`: no player, and neither finds anything.
+    pub fn set_player(&mut self, player: Option<flint_core::EntityId>) {
+        crate::lock_or_recover(&self.engine.ctx).player = player;
+    }
+
     pub fn set_camera(&mut self, position: [f32; 3], direction: [f32; 3]) {
         let mut c = crate::lock_or_recover(&self.engine.ctx);
         c.camera_position = position;
@@ -373,6 +392,14 @@ impl ScriptSystem {
     /// `SetLodScales` with [`set_lod_state`](Self::set_lod_state).
     pub fn drain_commands(&mut self) -> Vec<ScriptCommand> {
         self.engine.drain_commands()
+    }
+
+    /// The module commands marked [`ModuleCommand::before_steps`] since the
+    /// last drain (#1648), in the order they were asked, for the host to
+    /// hand over before the frame's fixed steps; every other command waits
+    /// for [`drain_commands`](Self::drain_commands).
+    pub fn drain_before_steps(&mut self) -> Vec<ScriptCommand> {
+        self.engine.drain_before_steps()
     }
 
     /// The quality settings in force, for `get_quality()`.
@@ -477,6 +504,19 @@ impl ScriptSystem {
             .set(value);
     }
 
+    /// Change a module's state in place (#1705): what a host refreshes every
+    /// frame (a package's clocks) keeps its allocations, where
+    /// [`set_module_state`](Self::set_module_state) would make a new value.
+    /// Never set, `f` gets `T::default()`.
+    pub fn with_module_state<T: std::any::Any + Send + Default, R>(
+        &mut self,
+        f: impl FnOnce(&mut T) -> R,
+    ) -> R {
+        f(crate::lock_or_recover(&self.engine.ctx)
+            .module_state
+            .get_mut::<T>())
+    }
+
     /// Where the scene's music is this frame, for `music_beat()`,
     /// `music_bar()` and `music_section()` (#745). Persistent: the host's
     /// music subsystem sets it every frame and [`MusicClock::default`]
@@ -484,39 +524,6 @@ impl ScriptSystem {
     pub fn set_music(&mut self, music: MusicClock) {
         let mut c = crate::lock_or_recover(&self.engine.ctx);
         c.music = music;
-    }
-
-    /// Where each playing `audio_source` is in its sound, and the output
-    /// latency where known, for `audio_position` / `audio_output_latency`
-    /// (#658). The host sets them every frame before scripts run, paused or
-    /// not.
-    pub fn set_audio_clock(
-        &mut self,
-        positions: &std::collections::HashMap<flint_core::EntityId, f64>,
-        output_latency: Option<f64>,
-    ) {
-        let mut c = crate::lock_or_recover(&self.engine.ctx);
-        c.audio_positions.clone_from(positions);
-        c.audio_output_latency = output_latency;
-    }
-
-    /// The handles (`play_sound*`'s, the audio engine's keys) of the sounds
-    /// playing now, for `is_sound_playing` (#1000). The host sets it every
-    /// frame before scripts run, beside [`set_audio_clock`](Self::set_audio_clock).
-    pub fn set_sounds_playing(&mut self, handles: impl IntoIterator<Item = u64>) {
-        let mut c = crate::lock_or_recover(&self.engine.ctx);
-        c.sounds_playing.clear();
-        c.sounds_playing.extend(handles);
-    }
-
-    /// The player's own bus volumes, by name, for `user_bus_volume`
-    /// (#1217): the host's at start and after each change. A bus missing
-    /// from it reads as 1.
-    pub fn set_user_bus_volumes<'a>(&mut self, volumes: impl IntoIterator<Item = (&'a str, f64)>) {
-        let mut c = crate::lock_or_recover(&self.engine.ctx);
-        c.user_bus_volumes.clear();
-        c.user_bus_volumes
-            .extend(volumes.into_iter().map(|(name, v)| (name.to_string(), v)));
     }
 
     /// Load the script a `script.source` names for a specific entity (for
@@ -672,20 +679,30 @@ impl ScriptSystem {
         c.ui_system.generate_draw_commands(screen_w, screen_h)
     }
 
-    /// Call on_animation_end(clip_name) for entities whose sprite animation finished
-    pub fn call_sprite_anim_ends(
-        &mut self,
-        world: &mut FlintWorld,
-        events: &[flint_animation::sprite_sync::SpriteAnimEndEvent],
-    ) {
-        self.engine.call_sprite_anim_ends(world, events);
+    /// Call `on_animation_end(clip)` on each entity's script, for each
+    /// `(entity, clip)` one-shot that ended (the animation package's, of
+    /// any kind of clip; ADR 0139 section 8)
+    pub fn call_animation_ends(&mut self, world: &mut FlintWorld, ends: &[(EntityId, String)]) {
+        self.engine.call_animation_ends(world, ends);
     }
 
-    /// Call on_sequence_cue(sequence, cue) for cues animation sequences passed
+    /// Call `on_animation_event(clip, event)` on each entity's script, for
+    /// each `(entity, clip, event)` a playing clip passed (the animation
+    /// package's, of any kind of clip; #1656)
+    pub fn call_animation_events(
+        &mut self,
+        world: &mut FlintWorld,
+        events: &[(EntityId, String, String)],
+    ) {
+        self.engine.call_animation_events(world, events);
+    }
+
+    /// Call `on_sequence_cue(sequence, cue)` on each entity's script, for
+    /// each `(entity, sequence, cue)` an animation sequence passed
     pub fn call_sequence_cues(
         &mut self,
         world: &mut FlintWorld,
-        cues: &[flint_animation::SequenceCueEvent],
+        cues: &[(EntityId, String, String)],
     ) {
         self.engine.call_sequence_cues(world, cues);
     }
@@ -742,6 +759,20 @@ impl ScriptSystem {
         self.engine.rhai_engine_mut()
     }
 
+    /// `f` with the engine and `world` lent to its calls, as a callback
+    /// batch lends it: what a package's tests evaluate its module's
+    /// functions under (physics' rays, #1617). Pair it with
+    /// [`state_scope`](Self::state_scope) for the run's resources.
+    #[doc(hidden)]
+    pub fn with_world<R>(
+        &mut self,
+        world: &mut FlintWorld,
+        f: impl FnOnce(&rhai::Engine) -> R,
+    ) -> R {
+        let _world = context::WorldScope::new(&self.engine.ctx, world);
+        f(self.engine.rhai_engine())
+    }
+
     /// Declare functions through the builder (ADR 0116): registered like
     /// [`Self::rhai_engine_mut`]'s, and listed with a doc and named
     /// parameters by [`Self::api_listing`] and `flint script api`.
@@ -783,12 +814,6 @@ impl ScriptSystem {
             callbacks: api::registry::CALLBACKS.to_vec(),
             gates: registry.gates().to_vec(),
         }
-    }
-
-    /// Set the terrain height sampling callback for scripts
-    pub fn set_terrain_height_fn(&mut self, f: Option<Box<dyn Fn(f32, f32) -> f32 + Send + Sync>>) {
-        let mut c = crate::lock_or_recover(&self.engine.ctx);
-        c.terrain_height_fn = f;
     }
 
     /// Install (or clear) the host's real text measurer used by
@@ -916,6 +941,20 @@ fn snapshot_action_values(input: &InputState) -> std::collections::HashMap<Strin
         }
     }
     map
+}
+
+/// The `axis2d` actions pushed this frame (#1820).
+fn snapshot_action_vec2s(input: &InputState) -> std::collections::HashMap<String, (f64, f64)> {
+    input
+        .config()
+        .actions
+        .iter()
+        .filter(|(_, cfg)| cfg.kind == flint_runtime::ActionKind::Axis2d)
+        .filter_map(|(name, _)| {
+            let (x, y) = input.action_vec2(name);
+            (x != 0.0 || y != 0.0).then(|| (name.clone(), (x as f64, y as f64)))
+        })
+        .collect()
 }
 
 #[cfg(test)]

@@ -22,13 +22,23 @@
 //! [build]                    # how flint build turns it on (Phase 1)
 //! features = ["living"]      # features of flint-player and flint-cli, same names
 //!
+//! [rust]                     # where its Rust joins the launchers (ADR 0137, #1554, #1555)
+//! player = "flint-living"    # the crate whose `player::PACKAGE` flint-player lists; one of `crates`
+//! cli = "flint-living"       # the crate whose `cli::extensions()` flint lists; one of `crates`
+//!
+//! [rust.devices]             # its crates' device features (#1568), as `crate/feature`: what
+//! # audio = ["flint-music/device"]   the launchers' `audio`, `gamepad` or `dialogs` turns on
+//!
 //! [provides]                 # what it owns; every item has exactly one owner
 //! crates = ["flint-living", "flint-wooze"]
 //! components = ["living_prop", "shallow_wooze"]
 //! archetypes = []
 //! scene_tables = ["living", "wooze"]
 //! script_modules = ["living", "wooze", "debug"]
+//! script_functions = ["tune_living", "wooze_at", ...]   # all those modules declare (#1641)
 //! commands = []              # paths below `flint`: "music chart", "asset generate"
+//! flags = []                 # its flags on a command it doesn't own: "render --ai-refine",
+//!                            #   or one value of one: "asset resolve --strategy ai_generate"
 //! ```
 //!
 //! Every read goes through the [`vfs`]. A mistake is a [`Diagnostic`]
@@ -64,7 +74,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 mod in_use;
-pub use in_use::{InUse, ListError, Listed, PackageList, Wanted};
+pub use in_use::{BuiltWithout, InUse, ListError, Listed, PackageList, Wanted};
 
 /// A package's manifest file name, in the package's own folder.
 pub const MANIFEST_FILE: &str = "package.toml";
@@ -74,13 +84,41 @@ pub const MANIFEST_FILE: &str = "package.toml";
 pub const PACKAGES_DIR: &str = "packages";
 
 /// The tables a manifest may hold.
-const TABLES: [&str; 4] = ["package", "requires", "build", "provides"];
+const TABLES: [&str; 7] = [
+    "package", "requires", "build", "rust", "with", "provides", "without",
+];
 
 /// The keys `[package]` may hold.
 const PACKAGE_KEYS: [&str; 6] = ["name", "version", "tier", "summary", "engine", "api"];
 
 /// The keys `[build]` may hold.
 const BUILD_KEYS: [&str; 1] = ["features"];
+
+/// The keys `[rust]` may hold.
+const RUST_KEYS: [&str; 3] = ["player", "cli", "devices"];
+
+/// The keys a `[with.<package>]` table may hold.
+const WITH_KEYS: [&str; 1] = ["features"];
+
+/// The keys `[without]` may hold.
+const WITHOUT_KEYS: [&str; 2] = ["does", "policies"];
+
+/// What a player built without the package still knows of it (`[without]`,
+/// ADR 0137 decision 8, #1585), so the kernel names no package: the line a
+/// scene that uses it hears is written from `[provides]`' components and
+/// scene tables and [`does`](Without::does), and each of
+/// [`policies`](Without::policies) is a name a game state may give in every
+/// build.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct Without {
+    /// What the scene's parts do in a build without the package, after
+    /// "the scene's <parts>": `stand still`. `None`: the kernel's words.
+    pub does: Option<String>,
+    /// The names a game state's policy may pause this package's subsystem
+    /// by (#727): `living`. A state naming one registers in a build
+    /// without the package too, and does nothing there.
+    pub policies: Vec<String>,
+}
 
 /// A package's tier (ADR 0136 decision 3): who has it without asking.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
@@ -128,16 +166,44 @@ pub enum Kind {
     SceneTable,
     ScriptModule,
     Command,
+    /// A flag on a command another package (or the kernel) owns (#1572).
+    Flag,
+    /// A kind of spec file the package makes assets from, as a pattern of
+    /// its name (`*.procgen.toml`, #1595): a scene naming one uses it.
+    Spec,
+    /// A field of a component another package owns, which this package
+    /// gives its meaning (`music_session.chart`, rhythm's, #1581): a scene
+    /// that writes it uses this package.
+    Field,
+    /// A part of a glTF model that draws only with this package, one of
+    /// [`MODEL_PARTS`] (`skin`, the rig's, #1811): a scene or prefab whose
+    /// model has one uses it.
+    ModelPart,
+    /// A function one of its script modules declares (#1641): a flint built
+    /// without the package never declared the module, so this is how it
+    /// knows a script's call of one is the package's.
+    ScriptFunction,
 }
 
+/// The parts of a glTF model the package scan reads off its file
+/// (`flint package used`, the goldens' placement check): `skin`, a model
+/// with skins, which only a build with GPU skinning draws (#1744, #1811).
+/// The package that draws one lists it under `[provides] model_parts`.
+pub const MODEL_PARTS: &[&str] = &["skin"];
+
 impl Kind {
-    pub const ALL: [Kind; 6] = [
+    pub const ALL: [Kind; 11] = [
         Kind::Crate,
         Kind::Component,
         Kind::Archetype,
         Kind::SceneTable,
         Kind::ScriptModule,
         Kind::Command,
+        Kind::Flag,
+        Kind::Spec,
+        Kind::Field,
+        Kind::ModelPart,
+        Kind::ScriptFunction,
     ];
 
     /// Its key in `[provides]`: `scene_tables`.
@@ -149,6 +215,11 @@ impl Kind {
             Kind::SceneTable => "scene_tables",
             Kind::ScriptModule => "script_modules",
             Kind::Command => "commands",
+            Kind::Flag => "flags",
+            Kind::Spec => "specs",
+            Kind::Field => "fields",
+            Kind::ModelPart => "model_parts",
+            Kind::ScriptFunction => "script_functions",
         }
     }
 
@@ -161,6 +232,11 @@ impl Kind {
             Kind::SceneTable => "scene table",
             Kind::ScriptModule => "script module",
             Kind::Command => "command",
+            Kind::Flag => "flag",
+            Kind::Spec => "spec",
+            Kind::Field => "field",
+            Kind::ModelPart => "model part",
+            Kind::ScriptFunction => "script function",
         }
     }
 }
@@ -175,6 +251,27 @@ pub struct Provides {
     pub script_modules: Vec<String>,
     /// Paths below `flint`, words split by one space: `music chart`.
     pub commands: Vec<String>,
+    /// Its flags on a command it doesn't own, as a line spells them: the
+    /// command's path, the flag and at most one value of it (`render
+    /// --ai-refine`, `asset resolve --strategy ai_generate`), #1572.
+    pub flags: Vec<String>,
+    /// The spec files it makes assets from, each a pattern of a file's
+    /// name, `*` and then its ending (`*.procgen.toml`), #1595.
+    pub specs: Vec<String>,
+    /// Its fields of a component another package owns, each
+    /// `<component>.<field>` (`music_session.chart`, #1581): a scene that
+    /// writes one needs this package, though the component is the other's.
+    pub fields: Vec<String>,
+    /// The parts of a glTF model only it draws, each one of
+    /// [`MODEL_PARTS`] (`skin`, #1811): a scene whose model has one needs
+    /// this package.
+    pub model_parts: Vec<String>,
+    /// Every function its script modules declare (#1641), so a flint built
+    /// without it can name a script's call of one as the package's, with
+    /// `flint build` to fix it, not as an unknown function. Held to the
+    /// modules by flint-cli's completeness test; the kernel, in every
+    /// build, lists none.
+    pub script_functions: Vec<String>,
 }
 
 impl Provides {
@@ -186,7 +283,41 @@ impl Provides {
             Kind::SceneTable => &self.scene_tables,
             Kind::ScriptModule => &self.script_modules,
             Kind::Command => &self.commands,
+            Kind::Flag => &self.flags,
+            Kind::Spec => &self.specs,
+            Kind::Field => &self.fields,
+            Kind::ModelPart => &self.model_parts,
+            Kind::ScriptFunction => &self.script_functions,
         }
+    }
+
+    /// Whether `item` of `kind` is one this package provides: the same
+    /// name, or for a field, one an entry names ([`field_names`], so each
+    /// field of a family, #1896).
+    pub fn lists(&self, kind: Kind, item: &str) -> bool {
+        self.entry_for(kind, item).is_some()
+    }
+
+    /// The entry of `kind` that names `item`, as the manifest writes it:
+    /// `terrain.grass.*` for the field `terrain.grass.density` (#1896),
+    /// else `item` itself.
+    pub fn entry_for(&self, kind: Kind, item: &str) -> Option<&str> {
+        self.of(kind)
+            .iter()
+            .find(|e| match kind {
+                Kind::Field => field_names(e, item),
+                _ => *e == item,
+            })
+            .map(String::as_str)
+    }
+
+    /// Whether `file` (a path, or a file's name) is a spec file one of
+    /// [`Provides::specs`]' patterns names.
+    pub fn makes_from(&self, file: &str) -> bool {
+        self.specs
+            .iter()
+            .filter_map(|p| spec_ending(p))
+            .any(|ending| file.len() > ending.len() && file.ends_with(ending))
     }
 
     fn of_mut(&mut self, kind: Kind) -> &mut Vec<String> {
@@ -197,6 +328,11 @@ impl Provides {
             Kind::SceneTable => &mut self.scene_tables,
             Kind::ScriptModule => &mut self.script_modules,
             Kind::Command => &mut self.commands,
+            Kind::Flag => &mut self.flags,
+            Kind::Spec => &mut self.specs,
+            Kind::Field => &mut self.fields,
+            Kind::ModelPart => &mut self.model_parts,
+            Kind::ScriptFunction => &mut self.script_functions,
         }
     }
 }
@@ -216,7 +352,31 @@ pub struct Package {
     pub requires: BTreeMap<String, String>,
     /// The Cargo features of flint-player and flint-cli that turn it on.
     pub features: Vec<String>,
+    /// The crate of its own (one of `provides.crates`) whose
+    /// `player::PACKAGE` the player launcher lists when the build has the
+    /// package (`[rust] player`, #1555); `None`: its player part, if any,
+    /// is still in flint-player.
+    pub player: Option<String>,
+    /// The crate of its own (one of `provides.crates`) whose
+    /// `cli::extensions()` the CLI launcher lists when the build has the
+    /// package (`[rust] cli`, #1554); `None` adds no command.
+    pub cli: Option<String>,
+    /// `[with.<package>] features` (ADR 0137 decision 9, #1558): a part of
+    /// this package that needs another one listed too, neither requiring
+    /// the other, and the Cargo features (`crate/feature`) that turn it on
+    /// when the game lists both. Living's `debug` module and panel are its
+    /// `[with.debug-hud]`.
+    pub with: BTreeMap<String, Vec<String>>,
+    /// `[rust.devices]` (#1568): for each of the launchers' device features
+    /// (`audio`, `gamepad`, `dialogs`), the features of this package's
+    /// crates it turns on, as `crate/feature` (each crate one of
+    /// `provides.crates`): flint-music's `device` is the sound card.
+    /// `scripts/package-sync.py` checks which names a launcher has, and
+    /// writes them into the launchers' `packages-<device>` features.
+    pub devices: BTreeMap<String, Vec<String>>,
     pub provides: Provides,
+    /// What a build without it still knows of it (`[without]`, #1585).
+    pub without: Without,
     /// The manifest it was read from.
     pub file: PathBuf,
 }
@@ -261,6 +421,10 @@ pub fn parse(text: &str, file: &Path) -> Result<Package, Vec<Diagnostic>> {
     let requires = p.requires(&table, package.as_ref().map(|(name, _)| name.as_str()));
     let features = p.features(&table);
     let provides = p.provides(&table);
+    let (player, cli) = p.rust(&table, &provides);
+    let devices = p.devices(&table, &provides);
+    let with = p.with(&table, package.as_ref().map(|(name, _)| name.as_str()));
+    let without = p.without(&table);
     match package {
         Some((name, head)) if p.problems.is_empty() => Ok(Package {
             name,
@@ -271,11 +435,49 @@ pub fn parse(text: &str, file: &Path) -> Result<Package, Vec<Diagnostic>> {
             api: head.api,
             requires,
             features,
+            player,
+            cli,
+            with,
+            devices,
             provides,
+            without,
             file: file.to_path_buf(),
         }),
         _ => Err(p.problems),
     }
+}
+
+/// [`Packages::style_owner`] among `packages`.
+pub(crate) fn style_owner_in<'p>(packages: &'p [Package], name: &str) -> Option<&'p Package> {
+    if !is_plain_name(name) {
+        return None;
+    }
+    let table = format!("post_process.styles.{name}");
+    packages
+        .iter()
+        .find(|p| p.provides.lists(Kind::Field, &table))
+}
+
+/// [`Packages::look_owner`] among `packages`.
+pub(crate) fn look_owner_in<'p>(packages: &'p [Package], name: &str) -> Option<&'p Package> {
+    if !is_plain_name(name) {
+        return None;
+    }
+    let file = format!("{name}.look.toml");
+    packages.iter().find(|p| {
+        p.file
+            .parent()
+            .is_some_and(|dir| vfs::is_file(dir.join("styles").join(&file)))
+    })
+}
+
+/// Whether `name` could be a style's or a look's name, `[a-z0-9_-]+`, so a
+/// path or a variant (`ascii{ramp=blocks}`) is no lookup.
+fn is_plain_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
 }
 
 /// Whether `name` is a package name: `[a-z][a-z0-9-]*`.
@@ -315,18 +517,36 @@ impl Packages {
     /// twice, a name other than its folder's, a requirement naming no
     /// package, more than one kernel, and an item two packages provide.
     pub fn read(dir: &Path) -> Packages {
+        Packages::read_with_game(dir, None)
+    }
+
+    /// [`read`](Self::read) of the engine's folder, then of a game's own
+    /// `packages/` (#1562), whose every package is `tier = "game"`, checked
+    /// against each other as one set.
+    pub fn read_with_game(dir: &Path, game: Option<&Path>) -> Packages {
         let mut out = Packages {
             dir: dir.to_path_buf(),
             ..Packages::default()
         };
+        out.read_folder(dir, false);
+        if let Some(game) = game {
+            out.read_folder(game, true);
+        }
+        out.packages
+            .sort_by(|a, b| (a.tier, &a.name).cmp(&(b.tier, &b.name)));
+        out.problems.extend(across(dir, &out.packages));
+        out
+    }
+
+    fn read_folder(&mut self, dir: &Path, game: bool) {
         let mut folders = match vfs::read_dir(dir) {
             Ok(entries) => entries,
             Err(e) => {
-                out.problems.push(
+                self.problems.push(
                     Diagnostic::error(codes::BAD_PACKAGE, format!("no package folder here: {e}"))
                         .file(dir),
                 );
-                return out;
+                return;
             }
         };
         folders.sort();
@@ -336,25 +556,47 @@ impl Packages {
                 continue;
             }
             match read(&file) {
-                Ok(package) => out.packages.push(package),
-                Err(problems) => out.problems.extend(problems),
+                Ok(p) if game && p.tier != Tier::Game => self.problems.push(
+                    Diagnostic::error(
+                        codes::BAD_PACKAGE,
+                        format!("a game's own package is `tier = \"game\"`, not {}", p.tier),
+                    )
+                    .file(&file)
+                    .field("package.tier"),
+                ),
+                Ok(package) => self.packages.push(package),
+                Err(problems) => self.problems.extend(problems),
             }
         }
-        out.packages
-            .sort_by(|a, b| (a.tier, &a.name).cmp(&(b.tier, &b.name)));
-        out.problems.extend(across(dir, &out.packages));
-        out
     }
 
     pub fn get(&self, name: &str) -> Option<&Package> {
         self.packages.iter().find(|p| p.name == name)
     }
 
+    /// The package whose `[provides] specs` names `file` (a path, or a
+    /// file's name) as one of its spec files, if one does (#1595).
+    pub fn spec_owner(&self, file: &str) -> Option<&Package> {
+        self.packages.iter().find(|p| p.provides.makes_from(file))
+    }
+
     /// The package that provides `item` of `kind`, if one does.
     pub fn owner(&self, kind: Kind, item: &str) -> Option<&Package> {
-        self.packages
-            .iter()
-            .find(|p| p.provides.of(kind).iter().any(|i| i == item))
+        self.packages.iter().find(|p| p.provides.lists(kind, item))
+    }
+
+    /// The package whose style `name` is: the one whose `[provides] fields`
+    /// names its table, `post_process.styles.<name>` (#2018: a script's
+    /// `set_entity_style(e, "ascii")` is ascii's).
+    pub fn style_owner(&self, name: &str) -> Option<&Package> {
+        style_owner_in(&self.packages, name)
+    }
+
+    /// The package whose look `name` is: the one that keeps
+    /// `styles/<name>.look.toml` in its folder, where its player part
+    /// registers its looks from (#2018: `set_look("graphite")` is pencil's).
+    pub fn look_owner(&self, name: &str) -> Option<&Package> {
+        look_owner_in(&self.packages, name)
     }
 
     /// Whether any problem is an error.
@@ -408,6 +650,19 @@ fn across(dir: &Path, packages: &[Package]) -> Vec<Diagnostic> {
                     .file(&p.file)
                     .field(format!("requires.{wanted}"))
                     .hint_opt(did_you_mean(wanted, names.iter().copied())),
+                );
+            }
+        }
+        for other in p.with.keys() {
+            if !names.contains(&other.as_str()) {
+                problems.push(
+                    Diagnostic::error(
+                        codes::BAD_PACKAGE,
+                        format!("has a part with `{other}`, and no package is named that"),
+                    )
+                    .file(&p.file)
+                    .field(format!("with.{other}"))
+                    .hint_opt(did_you_mean(other, names.iter().copied())),
                 );
             }
         }
@@ -505,7 +760,7 @@ impl Parse<'_> {
                 self.error(
                     key.clone(),
                     format!(
-                        "unknown table `[{key}]` (the tables are [package], [requires], [build], [provides])"
+                        "unknown table `[{key}]` (the tables are [package], [requires], [build], [rust], [with], [provides], [without])"
                     ),
                 )
                 .hint = hint;
@@ -754,6 +1009,127 @@ impl Parse<'_> {
         self.strings(build, "build", "features")
     }
 
+    /// `[rust] player` and `cli`: each a crate the package provides, or a
+    /// mistake.
+    fn rust(
+        &mut self,
+        table: &toml::Table,
+        provides: &Provides,
+    ) -> (Option<String>, Option<String>) {
+        let Some(rust) = self.sub(table, "rust") else {
+            return (None, None);
+        };
+        self.unknown_keys(rust, "rust", &RUST_KEYS);
+        let mut crate_of = |key: &str| {
+            let krate = self.string(rust, "rust", key)?;
+            if !provides.crates.contains(&krate) {
+                self.error(
+                    format!("rust.{key}"),
+                    format!("`{krate}` is no crate of this package: name one of [provides] crates"),
+                );
+            }
+            Some(krate)
+        };
+        (crate_of("player"), crate_of("cli"))
+    }
+
+    /// `[rust.devices]`: device names, each a list of `crate/feature`, the
+    /// crate one of the package's own.
+    fn devices(
+        &mut self,
+        table: &toml::Table,
+        provides: &Provides,
+    ) -> BTreeMap<String, Vec<String>> {
+        let mut out = BTreeMap::new();
+        let Some(value) = table
+            .get("rust")
+            .and_then(toml::Value::as_table)
+            .and_then(|rust| rust.get("devices"))
+        else {
+            return out;
+        };
+        let Some(devices) = value.as_table() else {
+            self.error(
+                "rust.devices",
+                format!("a table, not {}", a(value.type_str())),
+            );
+            return out;
+        };
+        for name in devices.keys() {
+            let field = format!("rust.devices.{name}");
+            if !is_name(name) {
+                self.error(
+                    field,
+                    format!("`{name}` is no feature name: [a-z][a-z0-9-]*"),
+                );
+                continue;
+            }
+            let features = self.strings(devices, "rust.devices", name);
+            for (i, f) in features.iter().enumerate() {
+                let mistake = match f.split_once('/') {
+                    Some((krate, feature)) if !feature.is_empty() && !feature.contains('/') => {
+                        (!provides.crates.iter().any(|c| c == krate)).then(|| {
+                            format!(
+                                "`{krate}` is no crate of this package: name one of [provides] crates"
+                            )
+                        })
+                    }
+                    _ => Some(format!("`{f}` is no crate's feature: write `crate/feature`")),
+                };
+                if let Some(message) = mistake {
+                    self.error(format!("{field}[{i}]"), message);
+                }
+            }
+            out.insert(name.clone(), features);
+        }
+        out
+    }
+
+    /// `[with.<package>]`: each a table of `features`, naming a package
+    /// other than this one (whether it is one is the cross-file check's).
+    fn with(&mut self, table: &toml::Table, own: Option<&str>) -> BTreeMap<String, Vec<String>> {
+        let mut out = BTreeMap::new();
+        let Some(with) = self.sub(table, "with") else {
+            return out;
+        };
+        for (name, part) in with {
+            let field = format!("with.{name}");
+            if Some(name.as_str()) == own {
+                self.error(
+                    field,
+                    "a package's part with itself is the package: put it in [build]",
+                );
+                continue;
+            }
+            let Some(part) = part.as_table() else {
+                self.error(field, format!("a table, not {}", a(part.type_str())));
+                continue;
+            };
+            self.unknown_keys(part, &field, &WITH_KEYS);
+            out.insert(name.clone(), self.strings(part, &field, "features"));
+        }
+        out
+    }
+
+    /// `[without]`: `does`, a phrase, and `policies`, names.
+    fn without(&mut self, table: &toml::Table) -> Without {
+        let Some(without) = self.sub(table, "without") else {
+            return Without::default();
+        };
+        self.unknown_keys(without, "without", &WITHOUT_KEYS);
+        let does = self.string(without, "without", "does");
+        if does.as_deref().is_some_and(|d| d.trim().is_empty()) {
+            self.error(
+                "without.does",
+                "empty: say what the parts do, or leave the key out",
+            );
+        }
+        Without {
+            does,
+            policies: self.strings(without, "without", "policies"),
+        }
+    }
+
     fn provides(&mut self, table: &toml::Table) -> Provides {
         let mut out = Provides::default();
         let Some(provides) = self.sub(table, "provides") else {
@@ -773,7 +1149,194 @@ impl Parse<'_> {
                 );
             }
         }
+        for (i, flag) in out.flags.clone().iter().enumerate() {
+            if FlagLine::parse(flag).is_none() {
+                self.error(
+                    format!("provides.flags[{i}]"),
+                    format!(
+                        "`{flag}` is no flag line: a command's words below `flint`, then `--flag`, \
+                         then at most one value, one space apart"
+                    ),
+                );
+            }
+        }
+        for (i, spec) in out.specs.clone().iter().enumerate() {
+            if spec_ending(spec).is_none() {
+                self.error(
+                    format!("provides.specs[{i}]"),
+                    format!(
+                        "`{spec}` is no spec pattern: `*` and then the files' ending, as \
+                         `*.procgen.toml`"
+                    ),
+                );
+            }
+        }
+        if !out.script_functions.is_empty() && out.script_modules.is_empty() {
+            self.error(
+                "provides.script_functions",
+                "script functions with no script module: list the module that declares them \
+                 under [provides] script_modules",
+            );
+        }
+        for (i, field) in out.fields.clone().iter().enumerate() {
+            if field_of(field).is_none() {
+                self.error(
+                    format!("provides.fields[{i}]"),
+                    format!(
+                        "`{field}` is no field: a component's name, `.` and one of its \
+                         fields, as `music_session.chart`, or a family of them ending in \
+                         `.*`, as `terrain.grass.*`"
+                    ),
+                );
+            }
+        }
         out
+    }
+}
+
+/// A `[provides] fields` entry read: `("music_session", "chart")` of
+/// `music_session.chart`. The field may be a dotted key, as a schema
+/// declares `"grass.enabled"` on `terrain`, and its last part may be `*`
+/// (#1896): `terrain.grass.*` names every `grass.<key>` field of a
+/// terrain, one entry for a family of keys. `None` unless it is a
+/// component's name, `.`, then the field's names one `.` apart, a `*`
+/// only last and only after a name.
+pub fn field_of(entry: &str) -> Option<(&str, &str)> {
+    let (component, field) = entry.split_once('.')?;
+    let name = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+    let parts: Vec<&str> = field.split('.').collect();
+    let (last, before) = parts.split_last()?;
+    let fits =
+        before.iter().all(|p| name(p)) && (name(last) || (*last == "*" && !before.is_empty()));
+    (name(component) && fits).then_some((component, field))
+}
+
+/// Whether the `[provides] fields` entry `entry` names `item`, a field as
+/// a scene writes it (`<component>.<key>`, the key whole:
+/// `terrain.grass.enabled`): the same text, or under an entry's `.*`, a
+/// field the part before the `*` starts (`terrain.grass.*` names
+/// `terrain.grass.density`, never `terrain.grass` or `terrain.grassy`).
+pub fn field_names(entry: &str, item: &str) -> bool {
+    match entry.strip_suffix('*') {
+        Some(prefix) => item.len() > prefix.len() && item.starts_with(prefix),
+        None => entry == item,
+    }
+}
+
+/// Whether an entity writes a field the `[provides] fields` entry `entry`
+/// names, `component` being its table of a component by name (#1896): the
+/// question a host asks of a package's fields when the package isn't there
+/// to read them, an entry a family or one field alike.
+pub fn writes_field<'v>(entry: &str, component: impl Fn(&str) -> Option<&'v toml::Value>) -> bool {
+    let Some((name, _)) = field_of(entry) else {
+        return false;
+    };
+    component(name)
+        .and_then(toml::Value::as_table)
+        .is_some_and(|t| t.keys().any(|k| field_names(entry, &format!("{name}.{k}"))))
+}
+
+/// The style whose table a `[provides] fields` entry names (#2016):
+/// `ascii` of `post_process.styles.ascii`, the table of a style a package
+/// brings under the kernel's `[post_process.styles]`. A `style_mask`
+/// names that style by the same name (`style = "ascii"`), so the entry is
+/// how a host that lacks the package finds a mask that uses it. `None` for
+/// any other entry, a family (`post_process.styles.*`) among them.
+pub fn style_of_field(entry: &str) -> Option<&str> {
+    entry
+        .strip_prefix("post_process.styles.")
+        .filter(|style| is_style_name(style))
+}
+
+/// A style's name as a `post_process.styles.<name>` key gives it: one part,
+/// letters, digits and `_`.
+fn is_style_name(style: &str) -> bool {
+    !style.is_empty() && style.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// Whether a scene's top-level tables (`tables`, as written) write what a
+/// `[provides] fields` entry on a scene table names (#1915): the invert
+/// package's `post_process.styles.invert`, the table of a style it brings
+/// under the kernel's `[post_process.styles]`. The entry's parts are
+/// followed as nested tables (a dotted key written whole counts too, as a
+/// component's field is), and a last `*` is any key there.
+pub fn table_writes_field(entry: &str, tables: &toml::Table) -> bool {
+    let Some((table, field)) = field_of(entry) else {
+        return false;
+    };
+    let Some(mut at) = tables.get(table) else {
+        return false;
+    };
+    let parts: Vec<&str> = field.split('.').collect();
+    for (i, part) in parts.iter().enumerate() {
+        let Some(t) = at.as_table() else {
+            return false;
+        };
+        if *part == "*" {
+            return !t.is_empty();
+        }
+        if i + 1 < parts.len() && t.contains_key(&parts[i..].join(".")) {
+            return true;
+        }
+        match t.get(*part) {
+            Some(v) => at = v,
+            None => return false,
+        }
+    }
+    true
+}
+
+/// A `[provides] specs` pattern's ending: `.procgen.toml` of
+/// `*.procgen.toml`. `None` for anything else: the one `*` comes first, then
+/// a `.`, and no folder.
+pub fn spec_ending(pattern: &str) -> Option<&str> {
+    pattern
+        .strip_prefix('*')
+        .filter(|e| e.len() > 1 && e.starts_with('.') && !e.contains(['*', '/', '\\', ' ']))
+}
+
+/// A `[provides] flags` line read: `asset resolve --strategy ai_generate`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FlagLine<'a> {
+    /// The command's words below `flint`: `["asset", "resolve"]`.
+    pub command: Vec<&'a str>,
+    /// The flag as written, dashes and all: `--strategy`.
+    pub flag: &'a str,
+    /// One value of it, when the line names one: `ai_generate`.
+    pub value: Option<&'a str>,
+}
+
+impl<'a> FlagLine<'a> {
+    /// The line, or `None` when it isn't one.
+    pub fn parse(line: &'a str) -> Option<Self> {
+        let words: Vec<&str> = line.split(' ').collect();
+        let at = words.iter().position(|w| w.starts_with("--"))?;
+        let (command, rest) = words.split_at(at);
+        let named = |w: &&str| !w.is_empty() && !w.starts_with('-');
+        let flag = rest[0];
+        let ok = !command.is_empty()
+            && command.iter().all(named)
+            && flag.len() > 2
+            && rest.len() <= 2
+            && rest[1..].iter().all(named);
+        ok.then(|| Self {
+            command: command.to_vec(),
+            flag,
+            value: rest.get(1).copied(),
+        })
+    }
+
+    /// Whether the line's value names `given`: the same word, or for a
+    /// value ending `.*` (`render --sweep wooze.*`, #1595) any word that
+    /// starts with what comes before the `*`, more after it.
+    pub fn names_value(&self, given: &str) -> bool {
+        match self.value {
+            Some(value) => match value.strip_suffix('*').filter(|p| p.ends_with('.')) {
+                Some(prefix) => given.len() > prefix.len() && given.starts_with(prefix),
+                None => value == given,
+            },
+            None => false,
+        }
     }
 }
 

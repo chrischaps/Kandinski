@@ -8,7 +8,9 @@ use crate::component::{
     TableSchemaFile,
 };
 use crate::lint::SchemaKind;
+use crate::scene_rules::SceneRules;
 use flint_core::diagnostic::Diagnostic;
+use flint_core::package::{BuiltWithout, InUse};
 use flint_core::project::SchemaDirs;
 use flint_core::vfs;
 use flint_core::{FlintError, Result};
@@ -234,9 +236,20 @@ pub struct SchemaRegistry {
     archetype_origins: HashMap<String, ArchetypeOrigin>,
     /// What each component's panel is built from, for an extension.
     panel_inputs: HashMap<String, PanelInputs>,
+    /// What the scene pass says of each component's use, as its schema's
+    /// `[component.<name>.scene]` words it (#1688). Only the components
+    /// with rules.
+    scene_rules: HashMap<String, SceneRules>,
     /// What [`crate::lint`] found in each component and scene-table file
     /// loaded, in load order.
     lints: Vec<Diagnostic>,
+    /// The packages the project's `[packages]` let in when these schemas
+    /// were read (#1334), so a load names a left-out package's component
+    /// as `flint check` does (#1528). `None`: every package is in.
+    packages: Option<InUse>,
+    /// The packages the host was built without (#1601): it names their
+    /// components and tables itself, so a load's summary leaves them out.
+    built_without: Vec<BuiltWithout>,
 }
 
 impl SchemaRegistry {
@@ -256,7 +269,39 @@ impl SchemaRegistry {
     /// and an empty list, for the caller to remark on.
     pub fn resolve(scene: Option<&Path>, flags: &[impl AsRef<Path>]) -> Result<(Self, SchemaDirs)> {
         let dirs = flint_core::project::schema_dirs(scene, flags)?;
-        Ok((Self::load_from_directories(&dirs.dirs)?, dirs))
+        let mut registry = Self::load_from_directories(&dirs.dirs)?;
+        registry.set_packages(dirs.packages.clone());
+        Ok((registry, dirs))
+    }
+
+    /// The packages `[packages]` let in when these schemas were read
+    /// (`SchemaDirs::packages`), which [`resolve`](Self::resolve) sets: a
+    /// scene load turns a left-out package's `unknown-component` into
+    /// `unlisted-package` by it (#1528). `None` (the default): every
+    /// package is in.
+    pub fn packages(&self) -> Option<&InUse> {
+        self.packages.as_ref()
+    }
+
+    /// Set what [`packages`](Self::packages) answers: a host that read the
+    /// directories itself hands over its `SchemaDirs::packages`.
+    pub fn set_packages(&mut self, packages: Option<InUse>) {
+        self.packages = packages;
+    }
+
+    /// The packages the host loading with this registry was built without,
+    /// which [`set_built_without`](Self::set_built_without) sets: a scene
+    /// load's summary says no `unknown-component` or `unknown-table` for
+    /// what they provide (#1601). Empty (the default): it says them all.
+    pub fn built_without(&self) -> &[BuiltWithout] {
+        &self.built_without
+    }
+
+    /// Set what [`built_without`](Self::built_without) answers. Only a host
+    /// that says the package's own line for those names sets it, as the
+    /// player does at a scene's entry (`flint_player::packages::mark_built_without`).
+    pub fn set_built_without(&mut self, packages: Vec<BuiltWithout>) {
+        self.built_without = packages;
     }
 
     /// Load schemas from multiple directories, merging them in order.
@@ -395,7 +440,8 @@ impl SchemaRegistry {
 
     /// A component's fields are declared under `[component.<name>.fields]`;
     /// any key under `[component.<name>]` but `description`, `fields`,
-    /// `panel`, `extend` and `retired` is an error naming the file and the keys (#792).
+    /// `panel`, `extend`, `retired` and `scene` is an error naming the file and the keys
+    /// (#792), and so is a scene rule naming a code no list holds (#1688).
     /// Eleven engine files once put their fields there and loaded with none,
     /// so nothing in them was validated and no default applied.
     ///
@@ -432,6 +478,12 @@ impl SchemaRegistry {
                 message
             })
             .collect();
+        // A rule naming no code (#1688) would say nothing anyone can allow
+        stray.extend(
+            file.component
+                .iter()
+                .filter_map(|(name, def)| def.scene.as_ref().and_then(|rules| rules.problem(name))),
+        );
         if !stray.is_empty() {
             stray.sort();
             return Err(FlintError::ParseError(format!(
@@ -463,6 +515,12 @@ impl SchemaRegistry {
             self.component_origins
                 .insert(name.clone(), SchemaOrigin::declared(path, fields.keys()));
             self.panel_inputs.insert(name.clone(), inputs);
+            // A later layer's component replaces the earlier one whole, its
+            // rules too
+            match def.scene.filter(|rules| !rules.is_empty()) {
+                Some(rules) => self.scene_rules.insert(name.clone(), rules),
+                None => self.scene_rules.remove(&name),
+            };
             let schema = ComponentSchema {
                 name: name.clone(),
                 description: def.description,
@@ -517,6 +575,12 @@ impl SchemaRegistry {
                 inputs.table = def.panel;
             }
             schema.retired.extend(def.retired);
+            if let (SchemaKind::Component, Some(rules)) = (kind, def.scene) {
+                self.scene_rules
+                    .entry(name.clone())
+                    .or_default()
+                    .extend(rules);
+            }
             for (field, field_schema, panel) in fields_of(kind, &name, def.fields, &source) {
                 match &file {
                     Some(file) => origin.fields.insert(field.clone(), file.clone()),
@@ -533,6 +597,24 @@ impl SchemaRegistry {
             }
         }
         Ok(())
+    }
+
+    /// What the scene pass says of component `name`'s use, as its schema's
+    /// `[component.<name>.scene]` words it (#1688), if it says anything.
+    pub fn scene_rules_of(&self, name: &str) -> Option<&SceneRules> {
+        self.scene_rules.get(name)
+    }
+
+    /// Every component with scene rules, by name, in name order: what
+    /// `flint_scene::diagnose` runs on every scene.
+    pub fn scene_rules(&self) -> Vec<(&str, &SceneRules)> {
+        let mut all: Vec<(&str, &SceneRules)> = self
+            .scene_rules
+            .iter()
+            .map(|(name, rules)| (name.as_str(), rules))
+            .collect();
+        all.sort_unstable_by_key(|(name, _)| *name);
+        all
     }
 
     /// Where component `name` and each of its fields was declared (#794).
@@ -715,6 +797,12 @@ impl SchemaRegistry {
         self.component_origins.remove(&schema.name);
         self.panel_inputs.remove(&schema.name);
         self.components.insert(schema.name.clone(), schema);
+    }
+
+    /// Give component `name` the scene rules a schema file's
+    /// `[component.<name>.scene]` would (#1688), in place of any it had.
+    pub fn register_scene_rules(&mut self, name: &str, rules: SceneRules) {
+        self.scene_rules.insert(name.to_string(), rules);
     }
 
     /// Register an archetype schema directly

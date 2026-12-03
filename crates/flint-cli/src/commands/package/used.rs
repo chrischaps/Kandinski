@@ -5,20 +5,45 @@
 //! What counts as a use, each mapped to its owner by the manifests:
 //!
 //! - an entity's component and archetype, in a scene, a chunk or a prefab;
+//! - a field it writes that a package other than the component's gives
+//!   its meaning (`[provides] fields`: `music_session.chart` is rhythm's,
+//!   #1581), a family of keys named once by its entry (a terrain's
+//!   `grass.*` is grass's `terrain.grass.*`, #1896);
 //! - a scene's top-level table (`[living]`, `[wooze]`);
 //! - a script's call of a function in a package's script module (the
 //!   script checker's walk, so a comment or a string is no call);
-//! - a model or texture named by a procgen spec (a string that names one
-//!   of the project's specs, or a `*.procgen.toml` path): `procgen`'s.
+//! - a style or look a script names by a string literal to the kernel's
+//!   style functions (#2018): `set_entity_style(e, "ascii")` is ascii's
+//!   (the package whose `[provides] fields` gives `post_process.styles.ascii`),
+//!   `set_look("graphite")` pencil's (the package keeping
+//!   `styles/graphite.look.toml`), unless the game keeps a look of that name;
+//! - a game's own look file's `[post_process.styles.<style>]` table, as a
+//!   scene's;
+//! - a model or texture named by a spec (a string that names one of the
+//!   project's spec files, or a path one of them is spelled by): the
+//!   package whose `[provides] specs` names the file (`*.procgen.toml`,
+//!   #1595).
+//! - a part of a glTF model only a package draws, read off the `.glb` or
+//!   `.gltf` itself: one with skins is the package's whose `[provides]
+//!   model_parts` lists `skin` (the rig's, #1811).
 //!
 //! Then what those packages require comes along, said as `required by`. The
 //! kernel is every game's and is never listed.
+//!
+//! A standard package is in unless a game writes `name = false`, so a list
+//! of what was found still gives the game every standard package. One that
+//! the scan could have seen used and didn't is named with the line that
+//! leaves it out (#1536): `procgen = false   # nothing scanned uses it`.
+//! It is printed, never written: writing it changes what `flint build`
+//! gives a game whose table is empty today. `debug-hud` is never named:
+//! its use is the F3/F4 panels, which no file says.
 
-use super::{packages_dir_for, Packages};
+use super::{project_packages, Packages};
 use crate::output::{self, Answer};
 use anyhow::{Context, Result};
-use flint_core::package::{Kind, Tier};
+use flint_core::package::{spec_ending, Kind, Package, PackageList, Tier, Wanted};
 use flint_core::project::{shown, Project};
+use flint_script::check::NameKind;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -38,20 +63,20 @@ pub struct UsedArgs {
 
 /// One place a package is used.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-struct Use {
+pub(crate) struct Use {
     /// The file, from the project root.
-    file: String,
+    pub(crate) file: String,
     /// `component`, `archetype`, `scene table`, `script module`, `spec`.
-    kind: &'static str,
-    item: String,
+    pub(crate) kind: &'static str,
+    pub(crate) item: String,
 }
 
 /// What the scan found for one package.
 #[derive(Debug, Default)]
-struct Found {
-    uses: BTreeSet<Use>,
+pub(crate) struct Found {
+    pub(crate) uses: BTreeSet<Use>,
     /// The found packages that require it.
-    required_by: BTreeSet<String>,
+    pub(crate) required_by: BTreeSet<String>,
 }
 
 pub fn run(args: UsedArgs) -> Result<()> {
@@ -60,7 +85,7 @@ pub fn run(args: UsedArgs) -> Result<()> {
         None => Project::current()?,
     };
     let root = project.root.clone();
-    let packages = Packages::read(&packages_dir_for(&project)?);
+    let packages = project_packages(&project)?;
     let files = crate::commands::bundle::project_files(&root)?;
     let found = scan(&root, &files, &packages);
     let written = if args.write {
@@ -71,8 +96,10 @@ pub fn run(args: UsedArgs) -> Result<()> {
     output::emit(&answer(&project, &packages, &found, written.as_ref()))
 }
 
-/// Every package the files reach, by name, the kernel left out.
-fn scan(root: &Path, files: &[String], packages: &Packages) -> BTreeMap<String, Found> {
+/// Every package the files reach, by name, the kernel left out. The
+/// goldens' placement check reads it for the files one case reaches
+/// (`golden_lists`, #1745).
+pub(crate) fn scan(root: &Path, files: &[String], packages: &Packages) -> BTreeMap<String, Found> {
     let mut found: BTreeMap<String, Found> = BTreeMap::new();
     let add = |kind: Kind, item: &str, file: &str, found: &mut BTreeMap<String, Found>| {
         let Some(p) = packages.owner(kind, item) else {
@@ -88,33 +115,36 @@ fn scan(root: &Path, files: &[String], packages: &Packages) -> BTreeMap<String, 
         });
     };
 
-    // The project's procgen specs, by the name each states, else its stem
-    let specs: BTreeSet<String> = files
+    // The package a spec file's assets are made by: the one whose
+    // `[provides] specs` names the file (#1595)
+    let spec_owner = |file: &str| packages.spec_owner(file).filter(|p| p.tier != Tier::Kernel);
+    // The project's spec files, by the name each states, else its stem,
+    // each with its package
+    let specs: BTreeMap<String, String> = files
         .iter()
-        .filter(|f| f.ends_with(".procgen.toml"))
         .filter_map(|f| {
+            let owner = spec_owner(f)?;
+            let ending = owner
+                .provides
+                .specs
+                .iter()
+                .filter_map(|s| spec_ending(s))
+                .find(|e| f.ends_with(e))?;
             let text = std::fs::read_to_string(root.join(f)).ok()?;
             let stated = text
                 .parse::<toml::Table>()
                 .ok()
                 .and_then(|t| t.get("meta")?.get("name")?.as_str().map(str::to_string));
-            let stem = Path::new(f)
-                .file_name()?
-                .to_string_lossy()
-                .trim_end_matches(".procgen.toml")
-                .to_string();
-            Some(stated.unwrap_or(stem))
+            let name = Path::new(f).file_name()?.to_string_lossy().to_string();
+            let stem = name.strip_suffix(ending)?.to_string();
+            Some((stated.unwrap_or(stem), owner.name.clone()))
         })
         .collect();
-    let procgen = packages
-        .packages
-        .iter()
-        .find(|p| p.name == "procgen" && p.tier != Tier::Kernel)
-        .map(|p| p.name.clone());
 
     for file in files {
         let is_scene = file.ends_with(".scene.toml") || file.ends_with(".chunk.toml");
-        if !(is_scene || file.ends_with(".prefab.toml")) {
+        let is_look = file.ends_with(LOOK_ENDING);
+        if !(is_scene || is_look || file.ends_with(".prefab.toml")) {
             continue;
         }
         let Ok(text) = std::fs::read_to_string(root.join(file)) else {
@@ -123,40 +153,123 @@ fn scan(root: &Path, files: &[String], packages: &Packages) -> BTreeMap<String, 
         let Ok(doc) = text.parse::<toml::Table>() else {
             continue;
         };
+        // A game's own look is a `[post_process]` block as a scene's is
+        // (#2018): its `[post_process.styles.pencil]` is pencil's
+        if is_look {
+            for p in &packages.packages {
+                for entry in p.provides.of(Kind::Field) {
+                    if flint_core::package::table_writes_field(entry, &doc) {
+                        add(Kind::Field, entry, file, &mut found);
+                    }
+                }
+            }
+            continue;
+        }
         if is_scene {
             for key in doc.keys() {
                 if !matches!(key.as_str(), "scene" | "prefabs" | "entities") {
                     add(Kind::SceneTable, key, file, &mut found);
                 }
             }
+            // A field of a scene table another package gives its meaning:
+            // a style package's `[post_process.styles.<style>]` (#1915)
+            for p in &packages.packages {
+                for entry in p.provides.of(Kind::Field) {
+                    if flint_core::package::table_writes_field(entry, &doc) {
+                        add(Kind::Field, entry, file, &mut found);
+                    }
+                }
+            }
         }
-        if let Some(entities) = doc.get("entities").and_then(|e| e.as_table()) {
-            for entity in entities.values().filter_map(|e| e.as_table()) {
+        // Each entity, and each prefab instance's override of one
+        // (`[prefabs.<instance>.overrides.<entity>.<component>]`, #1980: the
+        // stylize props bench gives its props their styles there), which
+        // writes components as an entity does
+        let entities = doc
+            .get("entities")
+            .and_then(|e| e.as_table())
+            .into_iter()
+            .flat_map(|e| e.values());
+        let overrides = doc
+            .get("prefabs")
+            .and_then(|p| p.as_table())
+            .into_iter()
+            .flat_map(|p| p.values())
+            .filter_map(|instance| instance.get("overrides")?.as_table())
+            .flat_map(|o| o.values());
+        let tables: Vec<&toml::Table> = entities
+            .chain(overrides)
+            .filter_map(|e| e.as_table())
+            .collect();
+        {
+            for entity in tables {
                 for (key, value) in entity {
                     match (key.as_str(), value) {
                         ("archetype", toml::Value::String(a)) => {
                             add(Kind::Archetype, a, file, &mut found)
                         }
-                        (_, toml::Value::Table(_)) => add(Kind::Component, key, file, &mut found),
+                        (_, toml::Value::Table(fields)) => {
+                            add(Kind::Component, key, file, &mut found);
+                            // A field another package gives its meaning:
+                            // `music_session.chart` is rhythm's (#1581),
+                            // and a terrain's `grass.*` keys the grass's
+                            // (#1896), a family named once by its entry
+                            for field in fields.keys() {
+                                let item = format!("{key}.{field}");
+                                let entry = packages
+                                    .packages
+                                    .iter()
+                                    .find_map(|p| p.provides.entry_for(Kind::Field, &item));
+                                add(Kind::Field, entry.unwrap_or(&item), file, &mut found);
+                            }
+                            // A style the kernel's style mask names by its
+                            // name (`style_mask { style = "pencil" }`, #1980):
+                            // the package whose `[provides] fields` gives
+                            // the style's table, `post_process.styles.<name>`
+                            if key == "style_mask" {
+                                if let Some(style) = fields.get("style").and_then(|s| s.as_str()) {
+                                    let table = format!("post_process.styles.{style}");
+                                    if let Some(p) = packages
+                                        .owner(Kind::Field, &table)
+                                        .filter(|p| p.tier != Tier::Kernel)
+                                    {
+                                        found.entry(p.name.clone()).or_default().uses.insert(Use {
+                                            file: file.to_string(),
+                                            kind: Kind::Field.noun(),
+                                            item: format!("style_mask.style = \"{style}\""),
+                                        });
+                                    }
+                                }
+                            }
+                        }
                         _ => {}
                     }
                 }
             }
         }
-        if let Some(procgen) = &procgen {
-            let mut named = BTreeSet::new();
-            strings(&toml::Value::Table(doc), &mut |s| {
-                if s.ends_with(".procgen.toml") || specs.contains(s) {
-                    named.insert(s.to_string());
-                }
-            });
-            for spec in named {
-                found.entry(procgen.clone()).or_default().uses.insert(Use {
-                    file: file.clone(),
-                    kind: "spec",
-                    item: spec,
-                });
+        // A string naming a spec: a path of one, or a name one states
+        let mut named = BTreeMap::new();
+        strings(&toml::Value::Table(doc), &mut |s| {
+            let owner = spec_owner(s)
+                .map(|p| p.name.clone())
+                .or_else(|| specs.get(s).cloned());
+            if let Some(owner) = owner {
+                named.insert(s.to_string(), owner);
             }
+        });
+        for (spec, owner) in named {
+            found.entry(owner).or_default().uses.insert(Use {
+                file: file.clone(),
+                kind: Kind::Spec.noun(),
+                item: spec,
+            });
+        }
+    }
+
+    // Models: the parts of each a package draws (`skin`, #1811)
+    for file in files {
+        for part in model_parts(&root.join(file)) {
+            add(Kind::ModelPart, part, file, &mut found);
         }
     }
 
@@ -173,6 +286,37 @@ fn scan(root: &Path, files: &[String], packages: &Packages) -> BTreeMap<String, 
             let file = from_root(root, &file);
             for module in modules {
                 add(Kind::ScriptModule, &module, &file, &mut found);
+            }
+        }
+        // A style or look a script asks for by name (#2018): the kernel's
+        // `set_entity_style(e, "ascii")` draws with the ascii package, and
+        // `set_look("graphite")` lays pencil's look, unless the game keeps a
+        // look of that name itself (its tables are read above)
+        let own_looks: BTreeSet<&str> = files
+            .iter()
+            .filter_map(|f| {
+                Path::new(f)
+                    .file_name()?
+                    .to_str()?
+                    .strip_suffix(LOOK_ENDING)
+            })
+            .collect();
+        for (file, names) in checked.names {
+            let file = from_root(root, &file);
+            for named in names {
+                let (owner, kind) = match named.kind {
+                    NameKind::Style => (packages.style_owner(&named.name), "style"),
+                    NameKind::Look if own_looks.contains(named.name.as_str()) => continue,
+                    NameKind::Look => (packages.look_owner(&named.name), "look"),
+                };
+                let Some(p) = owner.filter(|p| p.tier != Tier::Kernel) else {
+                    continue;
+                };
+                found.entry(p.name.clone()).or_default().uses.insert(Use {
+                    file: file.clone(),
+                    kind,
+                    item: format!("{}(\"{}\")", named.function, named.name),
+                });
             }
         }
     }
@@ -196,6 +340,114 @@ fn scan(root: &Path, files: &[String], packages: &Packages) -> BTreeMap<String, 
         }
     }
     found
+}
+
+/// The parts of [`flint_core::package::MODEL_PARTS`] the glTF model at
+/// `path` has, read from its JSON (a `.glb`'s first chunk, or the whole
+/// `.gltf`): `skin` when it has skins. Nothing for any other file, or one
+/// that isn't a model.
+pub(crate) fn model_parts(path: &Path) -> Vec<&'static str> {
+    let name = path.to_string_lossy().to_ascii_lowercase();
+    let json: Option<Value> = if name.ends_with(".glb") {
+        std::fs::read(path).ok().and_then(|bytes| {
+            // The header (magic, version, length), then the JSON chunk's
+            // length and type
+            let word = |at: usize| -> Option<u32> {
+                Some(u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?))
+            };
+            (bytes.get(..4)? == b"glTF" && word(16)? == 0x4E4F_534A).then_some(())?;
+            let len = word(12)? as usize;
+            serde_json::from_slice(bytes.get(20..20 + len)?).ok()
+        })
+    } else if name.ends_with(".gltf") {
+        std::fs::read(path)
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+    } else {
+        None
+    };
+    let Some(json) = json else {
+        return Vec::new();
+    };
+    let skinned = json
+        .get("skins")
+        .and_then(Value::as_array)
+        .is_some_and(|s| !s.is_empty());
+    flint_core::package::MODEL_PARTS
+        .iter()
+        .copied()
+        .filter(|part| *part == "skin" && skinned)
+        .collect()
+}
+
+/// A look file's ending (`styles/<name>.look.toml`).
+const LOOK_ENDING: &str = ".look.toml";
+
+/// The comment a line that leaves a package out ends with.
+const NOTHING_USES_IT: &str = "# nothing scanned uses it";
+
+/// Whether the scan can see `p` used: it provides a component, archetype,
+/// scene table, script module, spec file (procgen's, used by the specs
+/// a file names) or a field of another's component. A package of crates and commands alone (`debug-hud`,
+/// the F3/F4 panels) is used where no file says so.
+fn seen_by_scan(p: &Package) -> bool {
+    [
+        Kind::Component,
+        Kind::Archetype,
+        Kind::SceneTable,
+        Kind::ScriptModule,
+        Kind::Spec,
+        Kind::Field,
+        Kind::ModelPart,
+    ]
+    .into_iter()
+    .any(|k| !p.provides.of(k).is_empty())
+}
+
+/// The standard packages nothing scanned uses that the scan could have
+/// seen used, in package order: each can be left out with `name = false`.
+/// Passed over: one with no build switch (it can't be dropped yet), one
+/// `[packages]` already names (set to `false`, or listed with a version,
+/// which `unused` reports), and one a listed package requires, since
+/// `false` there is a `bad-manifest`.
+fn left_out_lines(
+    packages: &Packages,
+    found: &BTreeMap<String, Found>,
+    listed: Option<&PackageList>,
+) -> Vec<String> {
+    // What the packages listed with a version bring, as the resolver does
+    let mut brought: BTreeSet<String> = BTreeSet::new();
+    let mut queue: Vec<String> = listed
+        .map(|l| {
+            l.entries
+                .iter()
+                .filter(|e| matches!(e.wanted, Wanted::Version(_)))
+                .map(|e| e.name.clone())
+                .collect()
+        })
+        .unwrap_or_default();
+    while let Some(name) = queue.pop() {
+        if let Some(p) = packages.get(&name) {
+            for needed in p.requires.keys() {
+                if brought.insert(needed.clone()) {
+                    queue.push(needed.clone());
+                }
+            }
+        }
+    }
+    packages
+        .packages
+        .iter()
+        .filter(|p| p.tier == Tier::Standard && !p.features.is_empty() && seen_by_scan(p))
+        .filter(|p| !found.contains_key(&p.name) && !brought.contains(&p.name))
+        .filter(|p| listed.and_then(|l| l.get(&p.name)).is_none())
+        .map(|p| p.name.clone())
+        .collect()
+}
+
+/// `procgen = false   # nothing scanned uses it`
+fn left_out_line(name: &str) -> String {
+    format!("{name} = false   {NOTHING_USES_IT}")
 }
 
 /// Every string in `value`, at any depth.
@@ -348,21 +600,53 @@ fn answer(
             unused.join(", ")
         ));
     }
+    let leave_out = left_out_lines(packages, found, listed);
+    // `--write` never writes one: it would change what `flint build` gives
+    // a game whose table is empty today
+    const YOURS: &str = "(a `= false` line is yours to add: `--write` never writes one, since \
+                         it changes what `flint build` gives the game)\n";
     match written {
-        Some(file) => text.push_str(&format!("wrote [packages] in {}\n", here(file))),
+        Some(file) => {
+            text.push_str(&format!("wrote [packages] in {}\n", here(file)));
+            if !leave_out.is_empty() {
+                text.push_str("\nnot written, under [packages]:\n");
+                for name in &leave_out {
+                    text.push_str(&left_out_line(name));
+                    text.push('\n');
+                }
+                text.push('\n');
+                text.push_str(YOURS);
+            }
+        }
         None => {
             text.push_str("\n[packages]\n");
             for line in &lines {
                 text.push_str(line);
                 text.push('\n');
             }
-            text.push_str("\n(`--write` adds these to flint.toml)\n");
+            for name in &leave_out {
+                text.push_str(&left_out_line(name));
+                text.push('\n');
+            }
+            text.push('\n');
+            match (lines.is_empty(), leave_out.is_empty()) {
+                (_, true) => text.push_str("(`--write` adds these to flint.toml)\n"),
+                (false, false) => {
+                    text.push_str("(`--write` adds the `\"*\"` lines to flint.toml)\n");
+                    text.push_str(YOURS);
+                }
+                (true, false) => text.push_str(YOURS),
+            }
         }
     }
     let json: Value = json!({
         "root": here(&project.root),
         "packages": json_packages,
         "lines": lines,
+        "leave_out": leave_out.iter().map(|name| json!({
+            "name": name,
+            "line": format!("{name} = false"),
+        })).collect::<Vec<_>>(),
         "unused": unused,
         "written": written.map(|f| here(f)),
     });
@@ -387,7 +671,16 @@ mod tests {
         let found = scan(&root, &files, &engine_packages());
         assert_eq!(
             found.keys().map(String::as_str).collect::<Vec<_>>(),
-            ["living", "procgen"]
+            // Its walker is the first-person package's (#1618)
+            // and it inks with contour and paints with Kuwahara (#1955, #1957)
+            [
+                "contour",
+                "first-person",
+                "kuwahara",
+                "living",
+                "physics",
+                "procgen"
+            ]
         );
         let living = &found["living"];
         assert!(living
@@ -401,7 +694,208 @@ mod tests {
         assert!(found["procgen"].required_by.contains("living"));
         assert_eq!(
             lines(&engine_packages(), &found),
-            ["procgen = \"*\"", "living = \"*\""]
+            [
+                "contour = \"*\"",
+                "first-person = \"*\"",
+                "kuwahara = \"*\"",
+                "physics = \"*\"",
+                "procgen = \"*\"",
+                "living = \"*\""
+            ]
+        );
+        // Procgen is used, so it isn't named to leave out; nothing scanned
+        // animates (#1620), emits (#1622) or poses (#1621), so animation,
+        // flipbook, particles and rig are, the grove has no terrain (#1623),
+        // makes no sound (#1619), has no comic page (#1739) and no sprite
+        // (#1665); it inks with contour and paints with Kuwahara, so those
+        // stay (#1955, #1957)
+        assert_eq!(
+            left_out_lines(&engine_packages(), &found, None),
+            [
+                "animation",
+                "ascii",
+                "audio",
+                "display-bloom",
+                "flipbook",
+                "grass",
+                "invert",
+                "ocean",
+                "palette-style",
+                "panels",
+                "particles",
+                "pencil",
+                "reality",
+                "rig",
+                "sprite",
+                "terrain",
+                "watercolor"
+            ]
+        );
+    }
+
+    /// #2018: a script that asks for a style or a look by name uses the
+    /// package that brings it, so neither is named to leave out; a look the
+    /// game keeps itself is its own, and its `[post_process.styles]` tables
+    /// are read as a scene's.
+    #[test]
+    fn a_style_or_look_a_script_names_uses_its_package() {
+        let packages = engine_packages();
+        let root = std::env::temp_dir().join(format!("flint-used-2018-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("scripts")).unwrap();
+        std::fs::create_dir_all(root.join("styles")).unwrap();
+        std::fs::write(
+            root.join("scripts/styled.rhai"),
+            "fn on_init() {\n    set_entity_style(self_entity(), \"ascii\");\n    \
+             set_look(\"graphite\");\n    set_look(\"blueprint\");\n}\n",
+        )
+        .unwrap();
+        // The game's own blueprint, drawn with watercolor, not pencil's
+        std::fs::write(
+            root.join("styles/blueprint.look.toml"),
+            "[look]\nname = \"blueprint\"\n\n[post_process.styles.watercolor]\nwet = 0.5\n",
+        )
+        .unwrap();
+        let files = vec![
+            "scripts/styled.rhai".to_string(),
+            "styles/blueprint.look.toml".to_string(),
+        ];
+        let found = scan(&root, &files, &packages);
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(
+            found.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["ascii", "pencil", "watercolor"]
+        );
+        let uses = |p: &str| -> Vec<(&str, &str, &str)> {
+            found[p]
+                .uses
+                .iter()
+                .map(|u| (u.file.as_str(), u.kind, u.item.as_str()))
+                .collect()
+        };
+        assert_eq!(
+            uses("ascii"),
+            [(
+                "scripts/styled.rhai",
+                "style",
+                "set_entity_style(\"ascii\")"
+            )]
+        );
+        assert_eq!(
+            uses("pencil"),
+            [("scripts/styled.rhai", "look", "set_look(\"graphite\")")]
+        );
+        assert_eq!(
+            uses("watercolor"),
+            [(
+                "styles/blueprint.look.toml",
+                "field",
+                "post_process.styles.watercolor"
+            )]
+        );
+        let left_out = left_out_lines(&packages, &found, None);
+        for p in ["ascii", "pencil", "watercolor"] {
+            assert!(!left_out.iter().any(|l| l == p), "{left_out:?}");
+        }
+    }
+
+    /// #1536: a scene that names no procgen spec gives `procgen = false`
+    /// as a line to add, and never `debug-hud`, which no file can show used.
+    #[test]
+    fn a_scene_naming_no_spec_names_procgen_to_leave_out_and_never_debug_hud() {
+        let packages = engine_packages();
+        let root = super::super::built_from().join("tests/fixtures/scenes");
+        let files = vec!["pbr_test.scene.toml".to_string()];
+        let found = scan(&root, &files, &packages);
+        assert!(found.is_empty(), "{found:?}");
+        assert_eq!(
+            left_out_lines(&packages, &found, None),
+            [
+                "animation",
+                "ascii",
+                "audio",
+                "contour",
+                "display-bloom",
+                "first-person",
+                "flipbook",
+                "grass",
+                "invert",
+                "kuwahara",
+                "ocean",
+                "palette-style",
+                "panels",
+                "particles",
+                "pencil",
+                "physics",
+                "procgen",
+                "reality",
+                "rig",
+                "sprite",
+                "terrain",
+                "watercolor"
+            ]
+        );
+        assert_eq!(
+            left_out_line("procgen"),
+            "procgen = false   # nothing scanned uses it"
+        );
+        let debug_hud = packages.get("debug-hud").expect("the engine has debug-hud");
+        assert_eq!(debug_hud.tier, Tier::Standard);
+        assert!(!seen_by_scan(debug_hud));
+
+        // A line [packages] already has, or a listed package that needs
+        // procgen, keeps it from being named; particles, which nothing
+        // there needs, is named still (#1622)
+        let list = |lines: &[(&str, Wanted)]| PackageList {
+            file: PathBuf::from("flint.toml"),
+            entries: lines
+                .iter()
+                .map(|(name, wanted)| flint_core::package::Listed {
+                    name: name.to_string(),
+                    wanted: wanted.clone(),
+                })
+                .collect(),
+        };
+        let any = || Wanted::Version("*".into());
+        for listed in [
+            list(&[("procgen", Wanted::Off)]),
+            list(&[("procgen", any())]),
+            list(&[("ai", any())]),
+            list(&[("living", any())]),
+        ] {
+            // Procgen isn't named once listed, or needed by what is
+            assert!(
+                !left_out_lines(&packages, &found, Some(&listed))
+                    .iter()
+                    .any(|p| p == "procgen"),
+                "{listed:?}"
+            );
+        }
+        // A listed package that needs nothing standard leaves it named
+        assert_eq!(
+            left_out_lines(&packages, &found, Some(&list(&[("music", any())]))),
+            [
+                "animation",
+                "ascii",
+                "contour",
+                "display-bloom",
+                "first-person",
+                "flipbook",
+                "grass",
+                "invert",
+                "kuwahara",
+                "ocean",
+                "palette-style",
+                "panels",
+                "particles",
+                "pencil",
+                "physics",
+                "procgen",
+                "reality",
+                "rig",
+                "sprite",
+                "terrain",
+                "watercolor"
+            ]
         );
     }
 }
