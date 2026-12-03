@@ -7,22 +7,6 @@
 //! coupling) stays declared on each command so `--help` keeps saying the
 //! right thing.
 
-/// The manifest/chart/base-dir trio shared by `music chart play` and
-/// `music chart replay`.
-#[derive(clap::Args)]
-pub struct ChartCommonArgs {
-    /// Path to the suite manifest (.suite.toml)
-    pub manifest: String,
-
-    /// Beatmap chart (.chart.toml) for the suite
-    #[arg(long)]
-    pub chart: String,
-
-    /// Directory the manifest's file paths are relative to (default: cwd)
-    #[arg(long)]
-    pub base_dir: Option<String>,
-}
-
 /// `--style` and `--style-time`, shared by `flint render`, the headless
 /// `flint edit --render` paths (#271), `flint play` and the scene viewer
 /// (#328, which write the words over every scene load and hot reload).
@@ -67,33 +51,13 @@ impl StyleArgs {
             }
         }
     }
-
-    /// Apply the words to `renderer`'s config and build the styles they
-    /// turned on. A no-op without any, so a capture without them is
-    /// unchanged. The post time goes in with the frame's inputs
-    /// ([`look_time`](Self::look_time)).
-    pub fn apply_to_renderer(
-        &self,
-        renderer: &mut flint_render::SceneRenderer,
-        device: &wgpu::Device,
-    ) {
-        if !self.styles.is_empty() {
-            let mut config = renderer.post_process_config().clone();
-            self.apply(&mut config, renderer.styles());
-            renderer.set_post_process_config(config);
-            renderer.ensure_style_resources(device);
-        }
-    }
-
-    /// `--style-time` as the frame's `look_time`: the post time animated
-    /// styles see, held there (#328); none leaves it at the frame's clock.
-    pub fn look_time(&self) -> Option<f64> {
-        self.style_time.map(f64::from)
-    }
+    // The editors that laid the words over a renderer (the model previewer
+    // and the effect editor) are their packages' since #1621 and #1622: each
+    // is handed the words (`ModelEdit::styles`, `EffectEdit::styles`)
 }
 
 fn parse_style_spec(s: &str) -> Result<String, String> {
-    match flint_render::stylize::StyleSpec::parse(s, &flint_render::stylize::StyleRegistry::new()) {
+    match flint_render::stylize::StyleSpec::parse(s, &crate::base_styles()) {
         Ok(_) => Ok(s.to_string()),
         // Maybe a user style the scene's styles/ folder registers (#274):
         // StyleArgs::check decides once it is loaded
@@ -102,49 +66,39 @@ fn parse_style_spec(s: &str) -> Result<String, String> {
     }
 }
 
-/// What `--debug-mode` accepts, and the mode each name selects: the parser
-/// and the render paths both read this one table, so a name can't be
-/// accepted and then fall through to plain PBR, or matched and never
-/// accepted (#308). Every mode but PBR, the default, has exactly one name
-/// (held by `debug_mode_names_cover_every_mode`).
-pub(crate) const DEBUG_MODES: &[(&str, flint_render::DebugMode)] = {
-    use flint_render::DebugMode::*;
-    &[
-        ("wireframe", WireframeOnly),
-        ("wireframe-overlay", WireframeOverlay),
-        ("normals", Normals),
-        ("depth", Depth),
-        ("uv", UvChecker),
-        ("unlit", Unlit),
-        ("metalrough", MetallicRoughness),
-        ("style", StyleMask),
-        ("edges", StyleEdges),
-    ]
-};
+/// What `--debug-mode` accepts as a shading mode, and the mode each name
+/// selects: the renderer's one table (`DebugMode::NAMES`, the player's too
+/// since #1770), so a name can't be accepted and then fall through to
+/// plain PBR, or matched and never accepted (#308). Every mode but PBR,
+/// the default, has exactly one name (held by
+/// `debug_mode_names_cover_every_mode`).
+pub(crate) const DEBUG_MODES: &[(&str, flint_render::DebugMode)] = flint_render::DebugMode::NAMES;
 
-pub(crate) fn parse_debug_mode(s: &str) -> Result<flint_render::DebugMode, String> {
-    DEBUG_MODES
-        .iter()
-        .find(|(name, _)| *name == s)
-        .map(|&(_, mode)| mode)
-        .ok_or_else(|| {
-            let names: Vec<&str> = DEBUG_MODES.iter().map(|(name, _)| *name).collect();
-            format!(
-                "unknown debug mode '{s}'; valid values: {}",
-                names.join(", ")
-            )
-        })
+/// A `--debug-mode` word: one of the renderer's shading modes, else a
+/// debug view a package of this build registered (#1770: the physics
+/// package's colliders, joints and contacts).
+pub(crate) fn parse_debug_mode(s: &str) -> Result<flint_package::debug_view::DebugChoice, String> {
+    flint_package::debug_view::choose(s, flint_player::packages::registry().debug_views())
 }
 
 /// The `--debug-mode` name of `mode`, for messages that quote the flag back.
 pub(crate) fn debug_mode_name(mode: flint_render::DebugMode) -> &'static str {
-    DEBUG_MODES
-        .iter()
-        .find(|&&(_, m)| m == mode)
-        .map_or("pbr", |&(name, _)| name)
+    mode.name()
+}
+
+/// A vector flag takes a value with a leading minus (`--target -60,2,120`,
+/// #1700), so a flag where its value should be (`--target --no-grid`)
+/// arrives as the value: name it, as clap's "a value is required" did.
+fn not_a_flag(s: &str) -> Result<(), String> {
+    let rest = s.strip_prefix('-').unwrap_or("");
+    if rest.starts_with('-') || rest.starts_with(|c: char| c.is_ascii_alphabetic()) {
+        return Err(format!("a value is required, not the flag '{s}'"));
+    }
+    Ok(())
 }
 
 pub(crate) fn parse_vec3(s: &str) -> Result<[f32; 3], String> {
+    not_a_flag(s)?;
     let parts: Vec<&str> = s.split(',').collect();
     if parts.len() != 3 {
         return Err(format!(
@@ -168,6 +122,7 @@ pub(crate) fn parse_vec3(s: &str) -> Result<[f32; 3], String> {
 }
 
 pub(crate) fn parse_vec4(s: &str) -> Result<[f32; 4], String> {
+    not_a_flag(s)?;
     let parts: Vec<&str> = s.split(',').collect();
     if parts.len() != 4 {
         return Err(format!(
@@ -219,14 +174,19 @@ pub fn load_scene(
 
 /// [`load_scene`], then living props' tables checked and the preset
 /// `[wooze] preset` names filled in (`flint_procgen::settle_scene`), as the
-/// player loads one: a scene loaded for drawing.
+/// player loads one: a scene loaded for drawing. They are the living
+/// package's tables: a build without it settles nothing (#1543, #1557), so
+/// the tables are drawn still, as the player built without `living` reads
+/// neither.
 pub fn load_settled(
     path: &str,
     registry: &flint_schema::SchemaRegistry,
 ) -> anyhow::Result<(flint_ecs::FlintWorld, flint_scene::SceneFile)> {
     use anyhow::Context;
     let (world, mut scene_file) = load_scene(path, registry)?;
-    flint_procgen::settle_scene(&mut scene_file, std::path::Path::new(path))
+    // Each package's settle, as the player's (`flint_player::settle_scene`,
+    // #1558)
+    flint_player::settle_scene(&mut scene_file, std::path::Path::new(path))
         .with_context(|| flint_scene::load_failed(path))?;
     Ok((world, scene_file))
 }
@@ -241,20 +201,12 @@ pub fn warn_dropped_schemas(dirs: &flint_schema::SchemaDirs) {
     }
 }
 
-/// The value of a `--max-cost` flag: dollars, `$` allowed, not negative.
-/// Here, not in `ai_costs`, so the flag parses alike in a build without the
-/// ai package (#1333), whose command then names the package.
-pub fn parse_usd(s: &str) -> std::result::Result<f64, String> {
-    let v: f64 = s
-        .trim()
-        .trim_start_matches('$')
-        .parse()
-        .map_err(|_| format!("'{s}' isn't an amount in USD (e.g. 0.50)"))?;
-    if !v.is_finite() || v < 0.0 {
-        return Err(format!("--max-cost must be a non-negative amount, not {s}"));
-    }
-    Ok(v)
-}
+/// The value of a `--max-cost` flag (dollars, `$` allowed, not negative):
+/// the Package API's (#1557), since the procgen package's commands read it
+/// too, as they and the terrain editor read its `random_seed`. Not in
+/// `ai_costs`, so the flag parses alike in a build without the ai package
+/// (#1333), whose command then names the package.
+pub use flint_package::cli::gen::parse_usd;
 
 #[cfg(test)]
 mod tests {
@@ -299,14 +251,23 @@ mod tests {
 
     #[test]
     fn every_listed_name_parses_to_its_mode_and_back() {
+        use flint_package::debug_view::DebugChoice;
         for &(name, mode) in DEBUG_MODES {
-            assert_eq!(parse_debug_mode(name), Ok(mode));
+            assert_eq!(parse_debug_mode(name), Ok(DebugChoice::Shading(mode)));
             assert_eq!(debug_mode_name(mode), name);
         }
         assert_eq!(
             parse_debug_mode("wireframe-overlay"),
-            Ok(DebugMode::WireframeOverlay)
+            Ok(DebugChoice::Shading(DebugMode::WireframeOverlay))
         );
+        // And each view a package of this build registered (#1770)
+        let views = flint_player::packages::registry().debug_views();
+        for view in views.map(|v| v.0.as_slice()).unwrap_or_default() {
+            assert_eq!(
+                parse_debug_mode(view.name),
+                Ok(DebugChoice::View(view.name))
+            );
+        }
     }
 
     #[test]
@@ -315,5 +276,17 @@ mod tests {
         for (name, _) in DEBUG_MODES {
             assert!(err.contains(name), "{err:?} does not list {name}");
         }
+        let views = flint_player::packages::registry().debug_views();
+        for view in views.map(|v| v.0.as_slice()).unwrap_or_default() {
+            assert!(
+                err.contains(view.name),
+                "{err:?} does not list {}",
+                view.name
+            );
+        }
     }
 }
+
+#[cfg(test)]
+#[path = "common_args_signed_tests.rs"]
+mod signed_tests;

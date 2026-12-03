@@ -258,9 +258,11 @@ impl ComponentSchema {
     }
 
     /// Whether the schema declares no field: it names the component and
-    /// checks nothing in it (a game's script-only component).
+    /// checks nothing in it (a game's script-only component). One that
+    /// retired fields isn't open even with none left (`sprite_animator`,
+    /// ADR 0139): a scene still writing them hears why they went.
     pub fn is_open(&self) -> bool {
-        self.fields.is_empty()
+        self.fields.is_empty() && self.retired.is_empty()
     }
 }
 
@@ -304,6 +306,11 @@ pub struct ComponentSchemaDefinition {
     /// to the declaring layer's.
     #[serde(default)]
     pub retired: BTreeMap<String, String>,
+    /// `[component.<name>.scene]` (#1688): what the scene pass says of the
+    /// component's use, in its owner's words ([`crate::scene_rules`]). An
+    /// extension's are added to the declaring layer's.
+    #[serde(default)]
+    pub scene: Option<crate::scene_rules::SceneRules>,
     /// Keys beside `description` and `fields`, which the loader refuses
     /// (#792): eleven engine files once declared their fields here, under
     /// `[component.x]` instead of `[component.x.fields]`, and loaded empty.
@@ -313,7 +320,14 @@ pub struct ComponentSchemaDefinition {
 
 /// The keys a `[component.<name>]` table may hold; any other is ignored by
 /// the loader and reported by [`lint`](crate::lint).
-pub const COMPONENT_KEYS: &[&str] = &["description", "fields", "panel", "extend", "retired"];
+pub const COMPONENT_KEYS: &[&str] = &[
+    "description",
+    "fields",
+    "panel",
+    "extend",
+    "retired",
+    "scene",
+];
 
 /// The keys a field definition may hold ([`DetailedFieldSchema`]).
 pub const FIELD_KEYS: &[&str] = &[

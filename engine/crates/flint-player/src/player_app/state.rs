@@ -18,16 +18,10 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-/// When the player generates a scene's procgen assets (`LaunchOptions::procgen_mode`).
-/// A build without the `procgen` feature (#754) generates none either way.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum ProcGenMode {
-    /// Generate during scene load; the first frame shows the real assets.
-    #[default]
-    Immediate,
-    /// Show placeholders at once and generate on the frame-budgeted queue.
-    Deferred,
-}
+/// When the player makes a scene's made assets (`LaunchOptions::procgen_mode`):
+/// the kernel's [`MakeMode`](flint_package::assets::MakeMode), under the name
+/// games set it by. A run without the procgen package makes none either way.
+pub use flint_package::assets::MakeMode as ProcGenMode;
 
 /// What the host asked for before the event loop started: the command line's
 /// flags (`flint-player`, `flint play`), the web page's query, an Android dev
@@ -57,6 +51,9 @@ pub struct LaunchOptions {
     /// Frames the CPU may queue ahead of the display, 1 to 3
     /// (`--frame-latency`); `None` is `FLINT_FRAME_LATENCY`'s, else 2.
     pub frame_latency: Option<u32>,
+    /// HDR output (`--hdr-output`, #1356); `None` is `FLINT_HDR_OUTPUT`'s,
+    /// else off. Read when the window opens.
+    pub hdr_output: Option<flint_render::HdrWish>,
     /// Pace the game clock to the monitor's refresh under vsync
     /// (`--no-pacing` is `Some(false)`); `None` is `FLINT_PACING`'s, else on.
     pub pacing: Option<bool>,
@@ -99,6 +96,14 @@ pub struct LaunchOptions {
     /// screenshot (#102, the web's `?hold_at=`); `--screenshot-at` is the
     /// desktop's way.
     pub hold_at: Option<f64>,
+    /// `--prewarm SECS` (#1760, the web's `?prewarm=`): the first scene
+    /// opens already this many game seconds in, over its `[scene] prewarm`
+    /// (0 turns the scene's off). `scene_prewarm.rs`.
+    pub prewarm: Option<f64>,
+    /// `--debug-mode` (#1770, the web's `?debug_mode=`): a shading mode,
+    /// handed to the renderer when it is made, or a package's debug view,
+    /// shown from the first frame (`ShownViews`; the F3 panel turns it off).
+    pub debug_mode: Option<flint_package::debug_view::DebugChoice>,
     /// `--look` (#435): a look (a name or a `.look.toml` path) merged over
     /// every scene's `[post_process]` as it loads, as `flint render --look`
     /// does. Found again at each load, after that scene's user styles.
@@ -121,11 +126,6 @@ pub struct LaunchOptions {
     /// `on_expression` (`--expression-timeline`, `--expression-listen`;
     /// Flint#518). `None` when neither was given.
     pub expression_feed: Option<expression_feed::ExpressionFeed>,
-    /// `--compare A,B` (#238): the Living Props presets to compare, kept
-    /// across scenes and changed by the panel's picks, and whether to start
-    /// comparing (split or not) once a scene has props to compare.
-    pub compare: Option<(String, String)>,
-    pub compare_at_start: Option<bool>,
     /// `--strict-scripts` (#693): a run with any script error, at load or
     /// run time, fails (`PlayerApp::run_failure`), so a headless run of a
     /// broken game can't exit 0.
@@ -173,6 +173,7 @@ impl Default for LaunchOptions {
             pass_knobs: None,
             vsync: None,
             frame_latency: None,
+            hdr_output: None,
             pacing: None,
             procgen_mode: ProcGenMode::Immediate,
             render_scale: Default::default(),
@@ -183,14 +184,14 @@ impl Default for LaunchOptions {
             safe_area: None,
             touch_device: false,
             hold_at: None,
+            prewarm: None,
+            debug_mode: None,
             look: None,
             style_specs: Vec::new(),
             style_time: None,
             motion_hold: None,
             save_dir: None,
             expression_feed: None,
-            compare: None,
-            compare_at_start: None,
             strict_scripts: false,
             saves_in_memory: false,
             save_seed: None,
@@ -219,6 +220,7 @@ impl std::fmt::Debug for LaunchOptions {
             pass_knobs,
             vsync,
             frame_latency,
+            hdr_output,
             pacing,
             procgen_mode,
             render_scale,
@@ -229,14 +231,14 @@ impl std::fmt::Debug for LaunchOptions {
             safe_area,
             touch_device,
             hold_at,
+            prewarm,
+            debug_mode,
             look,
             style_specs,
             style_time,
             motion_hold,
             save_dir,
             expression_feed,
-            compare,
-            compare_at_start,
             strict_scripts,
             saves_in_memory,
             save_seed,
@@ -256,6 +258,7 @@ impl std::fmt::Debug for LaunchOptions {
             .field("pass_knobs", pass_knobs)
             .field("vsync", vsync)
             .field("frame_latency", frame_latency)
+            .field("hdr_output", hdr_output)
             .field("pacing", pacing)
             .field("procgen_mode", procgen_mode)
             .field("render_scale", render_scale)
@@ -266,14 +269,14 @@ impl std::fmt::Debug for LaunchOptions {
             .field("safe_area", safe_area)
             .field("touch_device", touch_device)
             .field("hold_at", hold_at)
+            .field("prewarm", prewarm)
+            .field("debug_mode", debug_mode)
             .field("look", look)
             .field("style_specs", style_specs)
             .field("style_time", style_time)
             .field("motion_hold", motion_hold)
             .field("save_dir", save_dir)
             .field("expression_feed", &expression_feed.is_some())
-            .field("compare", compare)
-            .field("compare_at_start", compare_at_start)
             .field("strict_scripts", strict_scripts)
             .field("saves_in_memory", saves_in_memory)
             .field("save_seed", save_seed)
@@ -321,12 +324,10 @@ pub struct SceneSettings {
     /// `[scene] input_config`: the scene's own input config, over the
     /// project's.
     pub input_config: Option<String>,
-    /// The scene's `[living]` and `[wooze]` tables (living props, #211-#252),
-    /// with a `[wooze] preset` filled in.
-    #[cfg(feature = "living")]
-    pub living: Option<flint_procgen::LivingDef>,
-    #[cfg(feature = "living")]
-    pub wooze: Option<flint_procgen::WoozeDef>,
+    /// `[scene] prewarm` (#1760): game seconds the scene has run when its
+    /// first frame is drawn (`scene_prewarm.rs`). `--prewarm` stands in for
+    /// it on the first scene.
+    pub prewarm: Option<f64>,
 }
 
 impl Default for SceneSettings {
@@ -344,10 +345,7 @@ impl Default for SceneSettings {
             tables: toml::Table::new(),
             preload_audio: true,
             input_config: None,
-            #[cfg(feature = "living")]
-            living: None,
-            #[cfg(feature = "living")]
-            wooze: None,
+            prewarm: None,
         }
     }
 }
@@ -366,13 +364,13 @@ pub(super) struct PostOverrides {
     pub(super) held_mode_params: [f32; 4],
     /// What the mode overwrote, put back the frame the script stops asking
     /// (a dead or hot-reloaded script must never freeze a tear over the
-    /// world), and the ocean tint it draws (`flint_render::render_mode`).
+    /// world), and the mode it drew, lent to the render features
+    /// (`flint_render::render_mode`: the ocean package tints its sea by it).
     pub(super) mode_shim: flint_render::render_mode::RenderModeShim,
     /// Rendering & Effects panel's "freeze script post overrides" switch
     /// (ADR 0053): while true the per-frame script/ladder override stamp is
     /// skipped so panel edits to contended post fields stick. Cached from
     /// the panel each frame (one-frame toggle lag, imperceptible).
-    #[cfg(feature = "debug-hud")]
     pub(super) debug_freeze: bool,
 }
 
@@ -414,10 +412,11 @@ impl PostOverrides {
         self.mode_shim.stamp(config, mode);
     }
 
-    /// The ocean tint the render mode draws (blood, the underside), for the
-    /// frame's inputs.
-    pub(super) fn ocean_tint(&self) -> Option<flint_render::OceanTint> {
-        self.mode_shim.ocean_tint()
+    /// The render mode drawn last, if any: lent to the frame's render
+    /// features (the ocean package's sea takes blood and the underside
+    /// from it, #1741).
+    pub(super) fn shown_mode(&self) -> Option<&flint_render::render_mode::RenderMode> {
+        self.mode_shim.shown()
     }
 }
 
@@ -469,6 +468,10 @@ pub(super) struct Hud {
     pub(super) key_note: super::key_note::KeyNote,
     /// The F1 card of the run's debug keys is showing (#717).
     pub(super) key_table_open: bool,
+    /// The run's debug HUD (#1559): what the debug-hud package registered
+    /// (`flint_package::hud`), made once a run with the run's panels.
+    /// `None` without the package: no panels, no F3, F4 or graph.
+    pub(super) debug: Option<Box<dyn flint_package::DebugHud>>,
 }
 
 impl Default for Hud {
@@ -493,6 +496,7 @@ impl Default for Hud {
             fonts_installed: false,
             key_note: Default::default(),
             key_table_open: false,
+            debug: None,
         }
     }
 }
@@ -505,8 +509,8 @@ pub(super) struct Stats {
     /// What the last HUD pass drew: a view drawn for the first frame since
     /// it changed leaves a note of what it cost (#1129)
     pub(super) drawn_view: super::StatsView,
-    /// The frame-time graph's buffers and ceiling, kept across frames
-    #[cfg(feature = "debug-hud")]
+    /// The frame-time graph's buffers, kept across frames (the debug HUD
+    /// draws them, and keeps the widget's ceiling)
     pub(super) graph: super::stats_view::StatsGraph,
     pub(super) frame_times: std::collections::VecDeque<f64>,
     /// The player turned the renderer's GPU timing on for the overlay
@@ -544,7 +548,6 @@ impl Default for Stats {
         Self {
             view: super::StatsView::Off,
             drawn_view: super::StatsView::Off,
-            #[cfg(feature = "debug-hud")]
             graph: Default::default(),
             frame_times: Default::default(),
             gpu_timing: false,

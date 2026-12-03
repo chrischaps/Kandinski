@@ -21,12 +21,11 @@
 //! player.add_extension(Box::new(MyGame { .. }));
 //! ```
 
-pub use crate::player_app::subsystem::Stage;
-use flint_audio::{AudioSystem, Bus};
-use flint_core::{EntityId, Vec3};
+use flint_core::EntityId;
 use flint_ecs::FlintWorld;
 use flint_import::ImportedMaterial;
-use flint_render::{Camera, GrassGround, SceneRenderer, Vertex};
+pub use flint_package::Stage;
+use flint_render::{Camera, SceneRenderer, Vertex};
 use flint_runtime::{GameClock, GameEvent, InputState, PersistentStore};
 use winit::event::{ElementState, WindowEvent};
 use winit::keyboard::{Key, KeyCode, ModifiersState, PhysicalKey};
@@ -67,28 +66,37 @@ pub trait PlayerExtension {
     /// listed as undeclared.
     fn declare_script_api(&mut self, _api: &mut flint_script::api::ScriptApi) {}
 
-    /// Register the game's own procgen generators (ADR 0119, #195). Called
-    /// once, from `add_extension`, after the script API hooks, with the
-    /// registry the player resolves every scene's `*.procgen.toml` specs
-    /// through; it already holds the
-    /// built-ins. A spec whose `generator` names a type registered here
-    /// resolves like a built-in's: generated at load (or queued, under
-    /// `--procgen-defer`), cached in memory and on the disk, and uploaded
-    /// before the model loader looks for a file of that name.
+    /// The run's resources (ADR 0137 decision 2), once, from
+    /// `add_extension`, after the script API hooks: where a package keeps
+    /// what a game may add to. The one use so far is a game's own procgen
+    /// generators (ADR 0119, #195), which go into the procgen package's
+    /// registry, built-ins already in:
     ///
-    /// A generator with a built-in's type name replaces the built-in.
-    /// Generators are `Send + Sync` and stateless; see
-    /// `crates/flint-procgen/CONTRIBUTING.md` for writing one. Add the
-    /// extension before the event loop starts: the first scene's specs are
-    /// resolved as it loads, and a spec resolved before its generator was
-    /// registered has already fallen through to a file or a placeholder.
+    /// ```ignore
+    /// fn resources(&mut self, resources: &mut flint_package::Resources) {
+    ///     if let Some(generators) = flint_procgen::player::generators_mut(resources) {
+    ///         generators.register(Box::new(RockGenerator));
+    ///     }
+    /// }
+    /// ```
+    ///
+    /// A spec whose `generator` names a type registered there resolves like
+    /// a built-in's: generated at load (or queued, under `--procgen-defer`),
+    /// cached in memory and on the disk, and uploaded before the model
+    /// loader looks for a file of that name. A generator with a built-in's
+    /// type name replaces the built-in. Generators are `Send + Sync` and
+    /// stateless; see `packages/procgen/crates/flint-procgen/CONTRIBUTING.md`
+    /// for writing one. Add the extension before the event loop starts: the
+    /// first scene's specs are resolved as it loads, and a spec resolved
+    /// before its generator was registered has already fallen through to a
+    /// file or a placeholder.
     ///
     /// Only the player sees these: `flint gen`, `flint edit` and
-    /// `flint render` build their registries from the built-ins alone. A
-    /// player built without the `procgen` feature (#754) has no registry,
-    /// and no such hook.
-    #[cfg(feature = "procgen")]
-    fn register_generators(&mut self, _registry: &mut flint_procgen::GeneratorRegistry) {}
+    /// `flint render` build their registries from the built-ins alone. In a
+    /// run without the procgen package there is no registry to find. This
+    /// was `register_generators(&mut GeneratorRegistry)` until #1557, which
+    /// moved procgen out of this crate.
+    fn resources(&mut self, _resources: &mut flint_package::Resources) {}
 
     /// The game's own Rust styles (#419): stylize passes written as the
     /// engine's are (a `static` [`StyleDescriptor`] built with its `const`
@@ -331,9 +339,12 @@ pub struct ExtensionCtx<'a> {
     /// [`PersistentStore::request_flush`] to save at the end of this frame
     /// instead. Scripts can read every key, so keep secrets out of it.
     pub persist: &'a mut PersistentStore,
-    /// The player's audio: play sounds, load sounds made in memory, and set
-    /// the mixer buses (ADR 0084). See [`ExtensionAudio`].
-    pub audio: ExtensionAudio<'a>,
+    /// The run's resources (ADR 0137): what the packages lend an
+    /// extension. The sound is the audio package's since #1619:
+    /// `flint_audio::player::audio(ctx.resources)` plays sounds, loads
+    /// sounds made in memory and sets the mixer buses (ADR 0084), `None`
+    /// in a build without the package or a run with no sound.
+    pub resources: &'a mut flint_package::Resources,
     /// The meshes uploaded as ray targets ([`MeshOptions::ray_target`]),
     /// where the last frame drew them (ADR 0105): cast a ray or a segment
     /// through it to find the first thing drawn along it. Empty until the
@@ -439,196 +450,6 @@ impl ExtensionCtx<'_> {
     }
 }
 
-/// The player's audio, as an extension reaches it (ADR 0084).
-///
-/// Sounds are cached by name, the same cache scripts' `play_sound` and
-/// `audio_source.file` read: a sound loaded here can be played from a
-/// script, and a file the scene preloaded (`audio/<file>`) can be played
-/// from here. Loading needs no audio device; playing without one does
-/// nothing, so a game needn't check.
-///
-/// ```ignore
-/// // Once: a sound made in code, mono at 44.1 kHz.
-/// ctx.audio.load_samples("blip", 44_100, &[&samples])?;
-/// // Any frame:
-/// ctx.audio.play("blip", &SoundOptions::new().volume(0.5).pitch(1.2))?;
-/// ctx.audio.play("audio/door.ogg", &SoundOptions::new().at(pos).distances(2.0, 60.0))?;
-/// // Heard from far off, fading like a sound in the open:
-/// ctx.audio.play("bell", &SoundOptions::new().at(pos).distances(10.0, 400.0).rolloff(0.7))?;
-/// ctx.audio.set_bus_volume(Bus::MUSIC, 0.4);
-/// // A bus the game's flint.toml declares ([audio.buses.voice]):
-/// if let Some(voice) = ctx.audio.bus("voice") {
-///     ctx.audio.play("line_04", &SoundOptions::new().bus(voice))?;
-/// }
-/// ```
-pub struct ExtensionAudio<'a> {
-    pub(crate) system: &'a mut AudioSystem,
-}
-
-impl<'a> ExtensionAudio<'a> {
-    pub(crate) fn new(system: &'a mut AudioSystem) -> Self {
-        Self { system }
-    }
-
-    /// Whether there's a device to play on. Without one, every sound is
-    /// silent, though loading still works.
-    pub fn is_available(&self) -> bool {
-        self.system.engine.is_available()
-    }
-
-    /// Whether a sound is cached under `name`.
-    pub fn has_sound(&self, name: &str) -> bool {
-        self.system.engine.has_sound(name)
-    }
-
-    /// Cache a sound made in memory: one channel (heard on both sides) or
-    /// two (left, right) of samples in -1..1 at `sample_rate` Hz. Replaces
-    /// any sound cached under `name`; one already playing plays on.
-    ///
-    /// A looping `audio_source` naming a sound that isn't cached yet stays
-    /// silent, so load before spawning the entity that plays it.
-    pub fn load_samples(
-        &mut self,
-        name: &str,
-        sample_rate: u32,
-        channels: &[&[f32]],
-    ) -> flint_core::Result<()> {
-        self.system
-            .engine
-            .load_sound_from_samples(name, sample_rate, channels)
-    }
-
-    /// Cache an encoded sound held in memory (WAV, OGG, FLAC or MP3), such
-    /// as one from `include_bytes!`. Replaces any sound cached under `name`.
-    pub fn load_bytes(&mut self, name: &str, bytes: Vec<u8>) -> flint_core::Result<()> {
-        self.system.engine.load_sound_from_bytes(name, bytes)
-    }
-
-    /// Play the cached sound `name` once. A preloaded file answers to its
-    /// path (`audio/door.ogg`) or its bare stem (`door`), as in scripts.
-    /// An unknown name is an error naming the nearest cached sound; with
-    /// no device it does nothing.
-    pub fn play(&mut self, name: &str, options: &SoundOptions) -> flint_core::Result<()> {
-        let engine = &mut self.system.engine;
-        let resolved = engine.resolve_sound(name).into_owned();
-        let name = resolved.as_str();
-        if !engine.has_sound(name) {
-            return Err(engine.not_cached(name));
-        }
-        if !engine.is_available() {
-            return Ok(());
-        }
-        match options.at {
-            Some(at) => engine.play_oneshot_at(
-                name,
-                at,
-                options.volume,
-                options.pitch,
-                options.distances,
-                options.rolloff,
-                options.bus,
-            ),
-            None => engine
-                .play_non_spatial(name, options.volume, options.pitch, false, options.bus)
-                .map(drop),
-        }
-    }
-
-    /// Set a mixer bus's volume (linear: 0 mutes, 1 is unity). It scales
-    /// everything on the bus, scripts' sounds and `audio_source`s included,
-    /// on top of their own volumes. It stays set across scene transitions.
-    pub fn set_bus_volume(&mut self, bus: Bus, volume: f64) {
-        self.system.set_bus_volume(bus, volume);
-    }
-
-    /// Set a mixer bus's own low-pass cutoff, Hz (20000 is open, as low as
-    /// 10; #1218): it muffles the bus and the buses under it, nothing else.
-    pub fn set_bus_lowpass(&mut self, bus: Bus, hz: f64) {
-        self.system.set_bus_lowpass(bus, hz);
-    }
-
-    /// A bus by name: `sfx`, `music`, or one the game's `flint.toml`
-    /// declares under `[audio.buses]` (#730), for [`SoundOptions::bus`] and
-    /// [`set_bus_volume`](Self::set_bus_volume).
-    pub fn bus(&self, name: &str) -> Option<Bus> {
-        self.system.engine.bus(name)
-    }
-
-    /// Declare buses in code, as a manifest's `[audio.buses]` would: a game
-    /// that builds its mix at run time. Buses already there keep their
-    /// numbers; see `AudioEngine::set_buses`.
-    pub fn set_buses(&mut self, buses: &flint_audio::Buses) {
-        self.system.engine.set_buses(buses);
-    }
-}
-
-/// How [`ExtensionAudio::play`] plays a sound.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct SoundOptions {
-    /// Linear: 1 is the sound as made.
-    pub volume: f64,
-    /// Playback rate: 2 is an octave up and twice as fast.
-    pub pitch: f64,
-    pub bus: Bus,
-    /// Where the sound is, world units, so it pans and fades with distance
-    /// from the listener. `None` plays it flat, from nowhere.
-    pub at: Option<Vec3>,
-    /// For a placed sound, `(min, max)` from the listener: full volume
-    /// within `min`, silent past `max`.
-    pub distances: (f32, f32),
-    /// The curve between them (see [`flint_audio::engine::DEFAULT_ROLLOFF`]):
-    /// 2 holds the sound up and drops it near `max`; below 1 it falls away
-    /// soon after `min` and tails off, like a real sound in the open.
-    pub rolloff: f32,
-}
-
-impl Default for SoundOptions {
-    fn default() -> Self {
-        Self {
-            volume: 1.0,
-            pitch: 1.0,
-            bus: Bus::SFX,
-            at: None,
-            distances: flint_audio::engine::DEFAULT_DISTANCES,
-            rolloff: flint_audio::engine::DEFAULT_ROLLOFF,
-        }
-    }
-}
-
-impl SoundOptions {
-    /// Full volume, normal pitch, on the sfx bus, from nowhere.
-    pub fn new() -> Self {
-        Self::default()
-    }
-    pub fn volume(self, volume: f64) -> Self {
-        Self { volume, ..self }
-    }
-    pub fn pitch(self, pitch: f64) -> Self {
-        Self { pitch, ..self }
-    }
-    pub fn bus(self, bus: Bus) -> Self {
-        Self { bus, ..self }
-    }
-    /// Place the sound at `at`.
-    pub fn at(self, at: Vec3) -> Self {
-        Self {
-            at: Some(at),
-            ..self
-        }
-    }
-    /// The falloff of a placed sound (default 1 to 25).
-    pub fn distances(self, min: f32, max: f32) -> Self {
-        Self {
-            distances: (min, max),
-            ..self
-        }
-    }
-    /// The falloff curve of a placed sound (default 2).
-    pub fn rolloff(self, rolloff: f32) -> Self {
-        Self { rolloff, ..self }
-    }
-}
-
 /// The renderer and the device and queue it draws with.
 pub struct ExtensionGpu<'a> {
     pub renderer: &'a mut SceneRenderer,
@@ -685,51 +506,11 @@ impl ExtensionGpu<'_> {
         self.renderer.remove_mesh(name)
     }
 
-    /// Grow compute grass on the game's own ground: a density mask and a
-    /// height over a world rectangle (ADR 0089). Replaces any grass loaded,
-    /// a terrain's included. Call again whenever the ground changes, and
-    /// [`set_grass_config`](Self::set_grass_config) to retune it without
-    /// re-uploading the mask. Errs only when the mask or heights don't
-    /// match their stated sizes; on a device with no compute grass it does
-    /// nothing.
-    pub fn set_grass_ground(
-        &mut self,
-        config: &flint_terrain::GrassConfig,
-        ground: &GrassGround,
-    ) -> Result<(), String> {
-        self.renderer
-            .set_grass_ground(self.device, self.queue, config, ground)
-    }
-
-    /// Change the grass's look (colours, wind, density, reach) and keep its
-    /// ground. The instance buffer grows on the next frame if it must.
-    pub fn set_grass_config(&mut self, config: flint_terrain::GrassConfig) {
-        self.renderer.set_grass_config(config);
-    }
-
-    /// Repaint part of the grass ground's mask in place (ADR 0093): the
-    /// `width × height` texels at (`x`, `y`), from `bytes`, one a texel,
-    /// row by row toward +Z. Much cheaper than a whole
-    /// [`set_grass_ground`](Self::set_grass_ground) for a small change,
-    /// such as a clearing round something placed. Errs when no ground is
-    /// set, or the rectangle runs off the mask or `bytes` is the wrong
-    /// length; on a device with no compute grass it does nothing.
-    pub fn update_grass_mask(
-        &mut self,
-        x: u32,
-        y: u32,
-        width: u32,
-        height: u32,
-        bytes: &[u8],
-    ) -> Result<(), String> {
-        self.renderer
-            .update_grass_mask(self.queue, x, y, width, height, bytes)
-    }
-
-    /// Remove the grass, whatever ground it grows on.
-    pub fn clear_grass(&mut self) {
-        self.renderer.unload_grass();
-    }
+    // Grass on the game's own ground, its config and its mask's repaints
+    // are the grass package's render feature since #1742:
+    // `gpu.renderer.feature_mut::<flint_grass::render::GrassFeature>()`'s
+    // `set_grass_ground`, `set_grass_config`, `update_grass_mask` and
+    // `unload_grass`.
 
     /// Lay a ground fog over a world rectangle (ADR 0106): each texel of
     /// the map has a floor and an amount, and the fog lies on that floor,
@@ -749,37 +530,10 @@ impl ExtensionGpu<'_> {
         self.renderer.clear_ground_fog()
     }
 
-    /// Draw water on the game's own mesh (ADR 0094): a lake at its own
-    /// level, a river stepping down a valley. It shades as the `ocean` does
-    /// (waves, Fresnel, refraction, the cel ramp, shoreline foam), with the
-    /// body's tint, wave scale and flow; fast flow foams white. Build the
-    /// mesh with [`WaterBodyMesh::lake`](crate::WaterBodyMesh::lake) or
-    /// [`river`](crate::WaterBodyMesh::river), or supply your own. Replaces
-    /// any body set with this `id`. Errs when the mesh's indices are bad.
-    pub fn set_water_body(
-        &mut self,
-        id: &str,
-        mesh: &crate::WaterBodyMesh,
-        look: crate::WaterBodyLook,
-    ) -> Result<(), String> {
-        self.renderer.set_water_body(self.device, id, mesh, look)
-    }
-
-    /// Change a water body's look and keep its mesh. Returns whether it existed.
-    pub fn set_water_body_look(&mut self, id: &str, look: crate::WaterBodyLook) -> bool {
-        self.renderer.set_water_body_look(id, look)
-    }
-
-    /// Remove the water body set with `id`. Returns whether it existed.
-    pub fn remove_water_body(&mut self, id: &str) -> bool {
-        self.renderer.remove_water_body(id)
-    }
-
-    /// Remove every water body the game set (a scene's `water_body`
-    /// components stay).
-    pub fn clear_water_bodies(&mut self) {
-        self.renderer.clear_water_bodies();
-    }
+    // Water on the game's own mesh (ADR 0094) is the ocean package's since
+    // #1741: `renderer.feature_mut::<flint_ocean::render::OceanFeature>()`
+    // and its `set_body`, `set_body_look`, `remove_body`, `clear_bodies`,
+    // with the mesh built by `flint_player::WaterBodyMesh` as before.
 }
 
 /// How a runtime mesh takes part beyond being drawn, for
@@ -894,37 +648,6 @@ pub(crate) fn dispatch_key(extensions: &mut [Box<dyn PlayerExtension>], key: &Ke
 mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
-
-    #[test]
-    fn an_extension_loads_and_plays_sounds_made_in_memory() {
-        use flint_runtime::RuntimeSystem;
-        // As the player does at scene load: the listener placed sounds need.
-        let mut system = AudioSystem::new();
-        system.initialize(&mut FlintWorld::new()).unwrap();
-        let mut audio = ExtensionAudio::new(&mut system);
-        let click: Vec<f32> = (0..200).map(|i| 1.0 - i as f32 / 200.0).collect();
-        audio.load_samples("click", 44_100, &[&click]).unwrap();
-        assert!(audio.has_sound("click"));
-        // Flat and placed, with or without a device.
-        audio
-            .play("click", &SoundOptions::new().volume(0.5).pitch(1.3))
-            .unwrap();
-        let placed = SoundOptions::new()
-            .at(Vec3::new(4.0, 0.0, 2.0))
-            .distances(2.0, 80.0)
-            .rolloff(0.7)
-            .bus(Bus::MUSIC);
-        assert_eq!(placed.distances, (2.0, 80.0));
-        assert_eq!(placed.rolloff, 0.7);
-        assert_eq!(SoundOptions::new().rolloff, 2.0);
-        audio.play("click", &placed).unwrap();
-        assert!(audio.play("missing", &SoundOptions::new()).is_err());
-        audio.set_bus_volume(Bus::SFX, 0.25);
-        audio.set_bus_lowpass(Bus::SFX, 800.0);
-        assert_eq!(system.engine.bus_lowpass(Bus::SFX), Some(800.0));
-        // Scripts and audio_sources read the same cache.
-        assert!(system.engine.has_sound("click"));
-    }
 
     type Log = Arc<Mutex<Vec<String>>>;
 

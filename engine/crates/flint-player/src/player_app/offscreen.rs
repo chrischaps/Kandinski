@@ -151,12 +151,18 @@ impl PlayerApp {
             gpu.height,
             RendererConfig {
                 sample_count: self.launch.msaa_sample_count,
+                // The packages' render features (ADR 0141, #1736)
+                features: crate::packages::registry().render_features().make("player"),
+                composer: crate::packages::registry()
+                    .render_features()
+                    .composer("player"),
                 ..Default::default()
             },
         );
         if let Some(knobs) = &self.launch.pass_knobs {
             renderer.set_pass_knobs(Some(knobs.clone()));
         }
+        self.lay_debug_mode(&mut renderer);
         // egui sizes its atlas to the device, as `init_egui` has it
         let max_texture_side = gpu.device.limits().max_texture_dimension_2d as usize;
         self.hud
@@ -218,8 +224,7 @@ impl PlayerApp {
                 renderer: &mut *renderer,
                 world: &self.core.world,
                 camera: &self.camera,
-                #[cfg(feature = "living")]
-                living: &mut self.core.living_props,
+                resources: &mut self.core.resources,
             };
             self.core.subsystems.post_encode(&mut ctx);
         }
@@ -235,7 +240,7 @@ impl PlayerApp {
             renderer.frame_submitted();
         }
 
-        self.capture.last_frame_time = Some(self.core.clock.total_time);
+        self.capture.last_frame_time = Some(self.core.run_time());
         let flagged = self.capture_path_due();
         let scripted = self.capture.take_scripted();
         if flagged.is_none() && scripted.is_empty() {

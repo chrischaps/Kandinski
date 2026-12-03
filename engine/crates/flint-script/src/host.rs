@@ -1,7 +1,6 @@
 //! One host interface for what scripts ask (ADR 0116 decision 4, #697).
 //!
-//! A script's effect on anything but the world it is lent (a sound, a
-//! style, a scene change, the camera...) is a [`ScriptCommand`] the call
+//! A script's effect on anything but the world it is lent (a style, a scene change, the camera...) is a [`ScriptCommand`] the call
 //! queues. A host drains them ([`crate::ScriptSystem::drain_commands`]) and
 //! hands them to [`apply`], which is the one `match` over `ScriptCommand`:
 //! each variant becomes a call to its [`ScriptHost`] method. The player and
@@ -20,9 +19,7 @@
 //! overrides the method; a headless capture that can't names it on its
 //! presentation-only list (`flint_player::PRESENTATION_ONLY`).
 
-use crate::context::{
-    CameraOverrides, LogLevel, PostProcessOverrides, ScriptCommand, SoundPlay, SoundRef,
-};
+use crate::context::{CameraOverrides, LogLevel, PostProcessOverrides, ScriptCommand};
 use flint_core::quality::QualitySettings;
 use flint_core::EntityId;
 use std::collections::BTreeSet;
@@ -46,50 +43,6 @@ pub trait ScriptHost {
         warn_once(self.host_name(), command);
     }
 
-    // ── Sound ──
-    /// `handle` is the script's name for the sound, which `stop_sound` and
-    /// `set_sound_volume` give back (#699).
-    fn play_sound(&mut self, handle: u64, name: String, play: SoundPlay) {
-        self.unsupported("play_sound");
-    }
-    /// `distances` is `(min, max)` metres and `rolloff` the curve between,
-    /// `None` for the engine's defaults.
-    fn play_sound_at(
-        &mut self,
-        handle: u64,
-        name: String,
-        position: (f64, f64, f64),
-        play: SoundPlay,
-        distances: Option<(f32, f32)>,
-        rolloff: Option<f32>,
-    ) {
-        self.unsupported("play_sound_at");
-    }
-    /// Stop a sound a script started, or every one by that name, fading
-    /// over `fade` seconds.
-    fn stop_sound(&mut self, sound: SoundRef, fade: f64) {
-        self.unsupported("stop_sound");
-    }
-    fn set_sound_volume(&mut self, handle: u64, volume: f64, fade: f64) {
-        self.unsupported("set_sound_volume");
-    }
-    fn set_audio_lowpass(&mut self, cutoff_hz: f32) {
-        self.unsupported("set_audio_lowpass");
-    }
-    /// A mixer bus's volume, by the bus's name (#730).
-    fn set_bus_volume(&mut self, bus: String, volume: f64) {
-        self.unsupported("set_bus_volume");
-    }
-    /// The player's own volume for a bus, by name, saved between runs
-    /// (#1217).
-    fn set_user_bus_volume(&mut self, bus: String, volume: f64) {
-        self.unsupported("set_user_bus_volume");
-    }
-    /// A mixer bus's own low-pass cutoff, Hz, by the bus's name (#1218).
-    fn set_bus_lowpass(&mut self, bus: String, hz: f64) {
-        self.unsupported("set_bus_lowpass");
-    }
-
     // ── Events and the log ──
     /// A custom event for scripts' `on_event` (and the engine's own, such as
     /// `transition_complete`).
@@ -107,18 +60,6 @@ pub trait ScriptHost {
     }
 
     // ── Particles ──
-    fn emit_burst(&mut self, entity: EntityId, count: i64) {
-        self.unsupported("emit_burst");
-    }
-    fn play_effect(&mut self, handle: u64, name: String, position: (f64, f64, f64)) {
-        self.unsupported("play_effect");
-    }
-    fn stop_effect(&mut self, handle: u64) {
-        self.unsupported("stop_effect");
-    }
-    fn set_effect_param(&mut self, handle: u64, param: String, value: f64) {
-        self.unsupported("set_effect_param");
-    }
 
     // ── Styles ──
     fn set_entity_style(&mut self, entity: EntityId, style: String) {
@@ -136,16 +77,6 @@ pub trait ScriptHost {
         easing: String,
     ) {
         self.unsupported("tween_style_param");
-    }
-    fn tween(
-        &mut self,
-        entity: EntityId,
-        path: String,
-        target: toml::Value,
-        seconds: f64,
-        easing: flint_core::tween::Easing,
-    ) {
-        self.unsupported("tween");
     }
     fn clear_entity_style(&mut self, entity: EntityId) {
         self.unsupported("clear_entity_style");
@@ -175,20 +106,8 @@ pub trait ScriptHost {
     fn set_camera_cut_detection(&mut self, enabled: bool) {
         self.unsupported("set_camera_cut_detection");
     }
-    // ── Comic panels (#880) ──
-    fn set_panels(&mut self, layout: toml::Table) {
-        self.unsupported("set_panels");
-    }
-    fn set_panel(&mut self, name: String, keys: toml::Table) {
-        self.unsupported("set_panel");
-    }
-    fn remove_panel(&mut self, name: String) {
-        self.unsupported("remove_panel");
-    }
-    fn clear_panels(&mut self) {
-        self.unsupported("clear_panels");
-    }
-    fn rumble(&mut self, pad: i64, strength: f64, seconds: f64) {
+    /// A pad's low (heavy) and high (light) motors, each 0..1 (#1900).
+    fn rumble(&mut self, pad: i64, low: f64, high: f64, seconds: f64) {
         self.unsupported("rumble");
     }
     /// `set_look(name[, seconds])`, or `clear_look([seconds])` with `None`;
@@ -262,11 +181,6 @@ pub trait ScriptHost {
     fn unload_chunk(&mut self, chunk_id: String) {
         self.unsupported("unload_chunk");
     }
-
-    // ── Physics ──
-    fn set_velocity_2d(&mut self, entity: EntityId, vx: f64, vy: f64) {
-        self.unsupported("set_velocity_2d");
-    }
 }
 
 /// Carry out `cmd` on `host`: the one place a `ScriptCommand` is taken
@@ -274,39 +188,8 @@ pub trait ScriptHost {
 pub fn apply<H: ScriptHost + ?Sized>(host: &mut H, cmd: ScriptCommand) {
     use ScriptCommand as C;
     match cmd {
-        C::PlaySound { handle, name, play } => host.play_sound(handle, name, play),
-        C::PlaySoundAt {
-            handle,
-            name,
-            position,
-            play,
-            distances,
-            rolloff,
-        } => host.play_sound_at(handle, name, position, play, distances, rolloff),
-        C::StopSound { sound, fade } => host.stop_sound(sound, fade),
-        C::SetBusVolume { bus, volume } => host.set_bus_volume(bus, volume),
-        C::SetUserBusVolume { bus, volume } => host.set_user_bus_volume(bus, volume),
-        C::SetBusLowpass { bus, hz } => host.set_bus_lowpass(bus, hz),
-        C::SetSoundVolume {
-            handle,
-            volume,
-            fade,
-        } => host.set_sound_volume(handle, volume, fade),
-        C::SetAudioLowpass { cutoff_hz } => host.set_audio_lowpass(cutoff_hz),
         C::FireEvent { name, data } => host.fire_event(name, data),
         C::Log { level, message } => host.log(level, message),
-        C::EmitBurst { entity, count } => host.emit_burst(entity, count),
-        C::PlayEffect {
-            handle,
-            name,
-            position,
-        } => host.play_effect(handle, name, position),
-        C::StopEffect { handle } => host.stop_effect(handle),
-        C::SetEffectParam {
-            handle,
-            param,
-            value,
-        } => host.set_effect_param(handle, param, value),
         C::SetEntityStyle { entity, style } => host.set_entity_style(entity, style),
         C::SetStyleParam {
             entity,
@@ -320,13 +203,6 @@ pub fn apply<H: ScriptHost + ?Sized>(host: &mut H, cmd: ScriptCommand) {
             seconds,
             easing,
         } => host.tween_style_param(entity, param, target, seconds, easing),
-        C::Tween {
-            entity,
-            path,
-            target,
-            seconds,
-            easing,
-        } => host.tween(entity, path, target, seconds, easing),
         C::ClearEntityStyle { entity } => host.clear_entity_style(entity),
         C::SetPostStyle { style, enabled } => host.set_post_style(style, enabled),
         C::SetPostStyleParam {
@@ -344,15 +220,12 @@ pub fn apply<H: ScriptHost + ?Sized>(host: &mut H, cmd: ScriptCommand) {
         C::ResetPostStyle { style } => host.reset_post_style(style),
         C::ResetStyleHistory => host.reset_style_history(),
         C::SetCameraCutDetection { enabled } => host.set_camera_cut_detection(enabled),
-        C::SetPanels { layout } => host.set_panels(layout),
-        C::SetPanel { name, keys } => host.set_panel(name, keys),
-        C::RemovePanel { name } => host.remove_panel(name),
-        C::ClearPanels => host.clear_panels(),
         C::Rumble {
             pad,
-            strength,
+            low,
+            high,
             seconds,
-        } => host.rumble(pad, strength, seconds),
+        } => host.rumble(pad, low, high, seconds),
         C::SetLook { name, seconds } => host.set_look(name, seconds),
         C::PrepareLook { name } => host.prepare_look(name),
         C::SetCamera { camera } => host.set_camera(camera),
@@ -380,7 +253,6 @@ pub fn apply<H: ScriptHost + ?Sized>(host: &mut H, cmd: ScriptCommand) {
             chunk_id,
         } => host.load_chunk(path, offset_x, offset_y, chunk_id),
         C::UnloadChunk { chunk_id } => host.unload_chunk(chunk_id),
-        C::SetVelocity2D { entity, vx, vy } => host.set_velocity_2d(entity, vx, vy),
     }
 }
 
@@ -395,24 +267,11 @@ pub fn apply<H: ScriptHost + ?Sized>(host: &mut H, cmd: ScriptCommand) {
 pub fn command_name(cmd: &ScriptCommand) -> Option<&'static str> {
     use ScriptCommand as C;
     Some(match cmd {
-        C::PlaySound { .. } => "play_sound",
-        C::PlaySoundAt { .. } => "play_sound_at",
-        C::StopSound { .. } => "stop_sound",
-        C::SetSoundVolume { .. } => "set_sound_volume",
-        C::SetBusVolume { .. } => "set_bus_volume",
-        C::SetUserBusVolume { .. } => "set_user_bus_volume",
-        C::SetBusLowpass { .. } => "set_bus_lowpass",
-        C::SetAudioLowpass { .. } => "set_audio_lowpass",
         C::FireEvent { .. } => "fire_event",
         C::Log { .. } => return None,
-        C::EmitBurst { .. } => "emit_burst",
-        C::PlayEffect { .. } => "play_effect",
-        C::StopEffect { .. } => "stop_effect",
-        C::SetEffectParam { .. } => "set_effect_param",
         C::SetEntityStyle { .. } => "set_entity_style",
         C::SetStyleParam { .. } => "set_style_param",
         C::TweenStyleParam { .. } => "tween_style_param",
-        C::Tween { .. } => "tween",
         C::ClearEntityStyle { .. } => "clear_entity_style",
         C::SetPostStyle { .. } => "set_post_style",
         C::SetPostStyleParam { .. } => "set_post_style_param",
@@ -420,10 +279,6 @@ pub fn command_name(cmd: &ScriptCommand) -> Option<&'static str> {
         C::ResetPostStyle { .. } => "reset_post_style",
         C::ResetStyleHistory => "reset_style_history",
         C::SetCameraCutDetection { .. } => "set_camera_cut_detection",
-        C::SetPanels { .. } => "set_panels",
-        C::SetPanel { .. } => "set_panel",
-        C::RemovePanel { .. } => "remove_panel",
-        C::ClearPanels => "clear_panels",
         C::Rumble { .. } => "rumble",
         C::SetLook { .. } => "set_look",
         C::PrepareLook { .. } => "prepare_look",
@@ -444,7 +299,6 @@ pub fn command_name(cmd: &ScriptCommand) -> Option<&'static str> {
         C::ReplaceState { .. } => "replace_state",
         C::LoadChunk { .. } => "load_chunk",
         C::UnloadChunk { .. } => "unload_chunk",
-        C::SetVelocity2D { .. } => "set_velocity_2d",
     })
 }
 
@@ -479,7 +333,7 @@ mod tests {
     /// it said it couldn't.
     #[derive(Default)]
     struct Counting {
-        sounds: Vec<String>,
+        events: Vec<String>,
         unsupported: Vec<&'static str>,
     }
 
@@ -487,8 +341,8 @@ mod tests {
         fn unsupported(&mut self, command: &'static str) {
             self.unsupported.push(command);
         }
-        fn play_sound(&mut self, _handle: u64, name: String, _play: crate::SoundPlay) {
-            self.sounds.push(name);
+        fn fire_event(&mut self, name: String, _data: toml::Value) {
+            self.events.push(name);
         }
     }
 
@@ -498,10 +352,9 @@ mod tests {
         apply_all(
             &mut host,
             [
-                ScriptCommand::PlaySound {
-                    handle: 1,
+                ScriptCommand::FireEvent {
                     name: "ding".into(),
-                    play: crate::SoundPlay::default(),
+                    data: toml::Value::Boolean(true),
                 },
                 ScriptCommand::QuitGame,
                 ScriptCommand::SetTimeScale { scale: 0.5 },
@@ -511,7 +364,7 @@ mod tests {
                 },
             ],
         );
-        assert_eq!(host.sounds, ["ding"]);
+        assert_eq!(host.events, ["ding"]);
         assert_eq!(host.unsupported, ["quit_game", "set_time_scale"]);
     }
 

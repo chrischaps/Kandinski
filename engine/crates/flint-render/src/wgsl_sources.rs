@@ -16,10 +16,12 @@
 //! | `direct_light.wgsl` | the loops over every light | meshes, terrain |
 //! | `local_lights.wgsl` | one point or spot light at a point, for a look of its own | ocean, grass |
 //! | `tonemap.wgsl` | `aces_filmic` | meshes, terrain, ocean, the composite |
-//! | `pbr_surface.wgsl` | the PBR material and every fragment stage but the entry | meshes |
+//! | `pbr_surface.wgsl` | the PBR material, the lit surface, and a mesh's answers to the veils and the albedo | meshes |
 //! | `mesh_vertex.wgsl` | `TransformUniforms` at group 0, `world_of` / `clip_of` / `world_normal_of`, a woozy draw's `drifted` | meshes, terrain, ocean, grass, wireframe, the woozy stages, both masks |
 //! | `skinning.wgsl` | `skin_transform` (each shader binds its own `bone_matrices`) | skinned meshes, shadows, wireframe, the woozy stages, both masks |
-//! | `fog_veil.wgsl` | the fog veil's texel (#513) | meshes, particles |
+//! | `fog_veil.wgsl` | the fog veil's texel (#513) | meshes, and through `wgsl::FOG_VEIL` the particles and rig packages |
+//! | `coverage.wgsl` | the veils' fragment stages over `coverage_of` / `light_coverage_of` (#1914) | meshes, and through `wgsl::COVERAGE` the particles and rig packages |
+//! | `albedo.wgsl` | the style albedo's stage over `albedo_of` (#1914) | meshes, and through `wgsl::ALBEDO` the rig package |
 //!
 //! Before #738 each shader carried its own copy of what it used, and the
 //! copies drifted: #500 (spots lit backwards on meshes, not on terrain),
@@ -35,6 +37,10 @@
 //! and `drifted` come on, so the woozy stages read the same transform and
 //! the same products. The plain modules keep those lines as comments, so a
 //! scene with no woozy draw compiles what it did.
+//!
+//! An instanced module (#1824) is the same with `//FLINT_INSTANCE `
+//! ([`instanced`]): mesh_vertex.wgsl's `instances` and its copies of the
+//! products, the PBR and shadow shaders' instanced entry points.
 
 /// One shader: the shared files named, then its own, as one `&'static str`.
 macro_rules! wgsl {
@@ -43,8 +49,9 @@ macro_rules! wgsl {
     };
 }
 
-/// A static mesh: `vs_main` / `fs_main` and the surface's other stages
-/// (`fs_veil`, `fs_fog_veil`, `fs_fog_veil_light`, `fs_albedo`).
+/// A static mesh: `vs_main` / `fs_main`, and the style frame's stages over
+/// the surface's answers (`fs_veil`, `fs_veil_light`, `fs_fog_veil`,
+/// `fs_fog_veil_light`, `fs_albedo`; #1914).
 pub(crate) const SCENE: &str = wgsl!(
     "lights.wgsl",
     "light_bindings.wgsl",
@@ -55,11 +62,15 @@ pub(crate) const SCENE: &str = wgsl!(
     "mesh_vertex.wgsl",
     "fog_veil.wgsl",
     "pbr_surface.wgsl",
+    "coverage.wgsl",
+    "albedo.wgsl",
     "shader.wgsl",
 );
 
-/// A skinned mesh: `vs_skinned`, `fs_skinned`, `fs_skinned_lighten`, over
-/// the same surface as [`SCENE`].
+/// A skinned mesh's vertex stage, `vs_skinned`, over the same surface as
+/// [`SCENE`] (its veils' and albedo's stages): what the core's passes redraw
+/// a skinned mesh through. The rig package's skinned pipelines compose the
+/// same files with their fragment stages after (#1744).
 pub(crate) const SKINNED: &str = wgsl!(
     "lights.wgsl",
     "light_bindings.wgsl",
@@ -71,61 +82,13 @@ pub(crate) const SKINNED: &str = wgsl!(
     "skinning.wgsl",
     "fog_veil.wgsl",
     "pbr_surface.wgsl",
-    "skinned_shader.wgsl",
-);
-
-/// Terrain: its splat-map surface through the meshes' lighting.
-pub(crate) const TERRAIN: &str = wgsl!(
-    "lights.wgsl",
-    "light_bindings.wgsl",
-    "brdf.wgsl",
-    "shadows.wgsl",
-    "direct_light.wgsl",
-    "tonemap.wgsl",
-    "mesh_vertex.wgsl",
-    "terrain_shader.wgsl",
-);
-
-/// The ocean and water bodies: their own stylized shading, the scene's
-/// lights (the point and spot lights through `local_lights.wgsl`, #1048) and
-/// the sun's cascades.
-pub(crate) const OCEAN: &str = wgsl!(
-    "lights.wgsl",
-    "light_bindings.wgsl",
-    "brdf.wgsl",
-    "shadows.wgsl",
-    "local_lights.wgsl",
-    "tonemap.wgsl",
-    "mesh_vertex.wgsl",
-    "ocean_shader.wgsl",
-);
-
-/// Grass blades. The comb (#252) is shallow wooze's noise, so grass and a
-/// bench standing in it are moved by one field. Lanterns reach the blades
-/// through `local_lights.wgsl` (#1048).
-pub(crate) const GRASS: &str = wgsl!(
-    "wooze_noise.wgsl",
-    "lights.wgsl",
-    "light_bindings.wgsl",
-    "brdf.wgsl",
-    "shadows.wgsl",
-    "local_lights.wgsl",
-    "mesh_vertex.wgsl",
-    "grass_render.wgsl",
-);
-
-/// The skinned wireframe (#602): its edge lines on the scene's pose.
-pub(crate) const WIRE: &str = wgsl!(
-    "mesh_vertex.wgsl",
-    "skinning.wgsl",
-    "skinned_wire_shader.wgsl"
+    "coverage.wgsl",
+    "albedo.wgsl",
+    "skinned_vertex.wgsl",
 );
 
 /// The shadow pass's two vertex stages, static and skinned.
 pub(crate) const SHADOW: &str = wgsl!("skinning.wgsl", "shadow_shader.wgsl");
-
-/// Particles, whose fog veil is the meshes' texel.
-pub(crate) const PARTICLE: &str = wgsl!("fog_veil.wgsl", "particle_shader.wgsl");
 
 /// The shadow pass's woozy stages (#215), the plain ones' with the drift:
 /// a caster moves as it does in the main pass.
@@ -143,6 +106,28 @@ pub(crate) const WOOZE_SWITCH: &str = "//FLINT_WOOZE ";
 /// `source` with its woozy lines on.
 pub(crate) fn woozy(source: &str) -> String {
     source.replace(WOOZE_SWITCH, "")
+}
+
+/// The prefix an instanced module's lines lose (#1824): mesh_vertex.wgsl's
+/// `instances` and `instance_world_of`, `vs_instanced`, `vs_shadow_instanced`.
+pub(crate) const INSTANCE_SWITCH: &str = "//FLINT_INSTANCE ";
+
+/// `source` with its instanced lines on. A switched line that is the
+/// prefix alone (trimmed) is a blank line.
+pub(crate) fn instanced(source: &str) -> String {
+    source
+        .replace(INSTANCE_SWITCH, "")
+        .replace(INSTANCE_SWITCH.trim_end(), "")
+}
+
+/// The main pass's instanced module (#1824): [`SCENE`] with its instanced
+/// lines on, and lod_fade.wgsl after it for the faded copies' entry points
+/// (#1892, `vs_instanced_faded` / `fs_faded`), which no other module has.
+pub(crate) fn instanced_scene() -> String {
+    let mut source = instanced(SCENE);
+    source.push('\n');
+    source.push_str(crate::wgsl::LOD_FADE);
+    source
 }
 
 /// The main pass's woozy vertex stages (#215), `vs_wooze` and
@@ -170,12 +155,9 @@ pub(crate) const VOLUMETRIC: &str = wgsl!(
 
 /// Every assembled shader, by the name its errors should carry.
 #[cfg(test)]
-pub(crate) const ALL: [(&str, &str); 6] = [
+pub(crate) const ALL: [(&str, &str); 3] = [
     ("shader.wgsl", SCENE),
-    ("skinned_shader.wgsl", SKINNED),
-    ("terrain_shader.wgsl", TERRAIN),
-    ("ocean_shader.wgsl", OCEAN),
-    ("grass_render.wgsl", GRASS),
+    ("skinned_vertex.wgsl", SKINNED),
     ("volumetric_shader.wgsl", VOLUMETRIC),
 ];
 
@@ -211,7 +193,6 @@ mod tests {
             .map(|&(name, source)| (name, source.to_string()))
             .collect();
         out.extend([
-            ("skinned_wire_shader.wgsl", WIRE.to_string()),
             ("wooze_vertex.wgsl", wooze_vertex()),
             (
                 "style_mask.wgsl",
@@ -229,6 +210,7 @@ mod tests {
                 "selection_mask.wgsl (woozy)",
                 crate::selection_outline::mask_source(true),
             ),
+            ("shader.wgsl (instanced)", instanced_scene()),
         ]);
         out
     }
@@ -241,11 +223,11 @@ mod tests {
         }
         for (name, source) in [
             ("shadow_shader.wgsl", SHADOW),
-            ("particle_shader.wgsl", PARTICLE),
             ("wooze_shadow_shader.wgsl", WOOZE_SHADOW),
         ] {
             module(name, source);
         }
+        module("shadow_shader.wgsl (instanced)", &instanced(SHADOW));
     }
 
     /// #1244's done-when: the transform is declared in one file, and every
@@ -263,6 +245,12 @@ mod tests {
             ("fn world_normal_of(", "mesh_vertex.wgsl"),
             ("fn skin_transform(", "skinning.wgsl"),
             ("fn fog_veil_texel(", "fog_veil.wgsl"),
+            ("fn style_veil_texel(", "coverage.wgsl"),
+            ("fn fs_veil(", "coverage.wgsl"),
+            ("fn fs_veil_light(", "coverage.wgsl"),
+            ("fn fs_fog_veil(", "coverage.wgsl"),
+            ("fn fs_fog_veil_light(", "coverage.wgsl"),
+            ("fn fs_albedo(", "albedo.wgsl"),
         ] {
             let found: Vec<&str> = files
                 .iter()
@@ -312,7 +300,7 @@ mod tests {
     #[test]
     #[allow(clippy::disallowed_methods)] // a test reading the crate's own source tree
     fn the_pieces_are_only_taken_assembled() {
-        const PIECES: [&str; 20] = [
+        const PIECES: [&str; 18] = [
             "lights.wgsl",
             "light_bindings.wgsl",
             "brdf.wgsl",
@@ -323,15 +311,13 @@ mod tests {
             "mesh_vertex.wgsl",
             "skinning.wgsl",
             "fog_veil.wgsl",
+            "coverage.wgsl",
+            "albedo.wgsl",
             "shader.wgsl",
             "skinned_shader.wgsl",
-            "terrain_shader.wgsl",
-            "ocean_shader.wgsl",
-            "grass_render.wgsl",
             "volumetric_shader.wgsl",
             "skinned_wire_shader.wgsl",
             "shadow_shader.wgsl",
-            "particle_shader.wgsl",
             "wooze_vertex.wgsl",
         ];
         let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
@@ -344,7 +330,12 @@ mod tests {
                     dirs.push(path);
                     continue;
                 }
-                if path.extension().is_none_or(|e| e != "rs") || path.ends_with("wgsl_sources.rs") {
+                // The public prelude (ADR 0141 section 7) hands the pieces to
+                // render features, which compose them with their own
+                if path.extension().is_none_or(|e| e != "rs")
+                    || path.ends_with("wgsl_sources.rs")
+                    || path.ends_with("wgsl.rs")
+                {
                     continue;
                 }
                 let text = std::fs::read_to_string(&path).unwrap();
@@ -399,24 +390,82 @@ mod tests {
     }
 
     /// Every file in `src/` that is WGSL, by name and text (the stylize
-    /// folder's too), read from disk so a new copy anywhere is seen.
-    #[allow(clippy::disallowed_methods)] // a test reading the crate's own source tree
+    /// folder's too), read from disk so a new copy anywhere is seen; and
+    /// every render feature's (ADR 0141 section 7): the WGSL files of each
+    /// package crate with a `render` Cargo feature, and the raw strings of
+    /// their Rust and of this crate's tests (the toy feature's), where a
+    /// feature's own WGSL sits. A feature that pastes `struct
+    /// LightUniforms` fails the tests that read this.
+    #[allow(clippy::disallowed_methods)] // a test reading the workspace's source tree
     fn wgsl_files() -> Vec<(String, String)> {
-        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let here = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
         let mut out = Vec::new();
-        let mut dirs = vec![src];
-        while let Some(dir) = dirs.pop() {
-            for entry in std::fs::read_dir(&dir).unwrap() {
-                let path = entry.unwrap().path();
-                if path.is_dir() {
-                    dirs.push(path);
-                } else if path.extension().is_some_and(|e| e == "wgsl") {
-                    let text = std::fs::read_to_string(&path).unwrap();
-                    out.push((path.display().to_string(), text));
+        let walk = |root: &std::path::Path, out: &mut Vec<(String, String)>, rust: bool| {
+            let mut dirs = vec![root.to_path_buf()];
+            while let Some(dir) = dirs.pop() {
+                let Ok(entries) = std::fs::read_dir(&dir) else {
+                    continue;
+                };
+                for entry in entries {
+                    let path = entry.unwrap().path();
+                    if path.is_dir() {
+                        dirs.push(path);
+                    } else if path.extension().is_some_and(|e| e == "wgsl") {
+                        let text = std::fs::read_to_string(&path).unwrap();
+                        out.push((path.display().to_string(), text));
+                    } else if rust && path.extension().is_some_and(|e| e == "rs") {
+                        let text = std::fs::read_to_string(&path).unwrap();
+                        for (n, raw) in raw_strings(&text).into_iter().enumerate() {
+                            out.push((format!("{}#raw{n}", path.display()), raw));
+                        }
+                    }
+                }
+            }
+        };
+        walk(&here.join("src"), &mut out, false);
+        walk(&here.join("tests"), &mut out, true);
+        let packages = here.join("../../packages");
+        for package in std::fs::read_dir(&packages).into_iter().flatten().flatten() {
+            for krate in std::fs::read_dir(package.path().join("crates"))
+                .into_iter()
+                .flatten()
+                .flatten()
+            {
+                let manifest =
+                    std::fs::read_to_string(krate.path().join("Cargo.toml")).unwrap_or_default();
+                if manifest
+                    .lines()
+                    .any(|l| l.trim_start().starts_with("render ="))
+                {
+                    walk(&krate.path().join("src"), &mut out, true);
                 }
             }
         }
         out
+    }
+
+    /// The raw string literals (`r#"..."#`) of a Rust file: where a
+    /// feature's WGSL is written inline.
+    fn raw_strings(text: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut rest = text;
+        while let Some(start) = rest.find("r#\"") {
+            let after = &rest[start + 3..];
+            let Some(end) = after.find("\"#") else {
+                break;
+            };
+            out.push(after[..end].to_string());
+            rest = &after[end + 2..];
+        }
+        out
+    }
+
+    /// The scan reaches the toy feature's inline WGSL (#1736).
+    #[test]
+    fn the_scans_reach_the_features_wgsl() {
+        assert!(wgsl_files()
+            .iter()
+            .any(|(path, text)| path.contains("feature_seam.rs") && text.contains("fn fs_slab")));
     }
 
     /// #738's done-when: the light layout is declared in one file, and the
@@ -514,7 +563,13 @@ mod tests {
         };
         let plain = entries(SCENE);
         assert_eq!(plain, entries(SKINNED));
-        for name in ["fs_veil", "fs_fog_veil", "fs_fog_veil_light", "fs_albedo"] {
+        for name in [
+            "fs_veil",
+            "fs_veil_light",
+            "fs_fog_veil",
+            "fs_fog_veil_light",
+            "fs_albedo",
+        ] {
             assert!(plain.iter().any(|n| n == name), "{name} missing");
         }
     }

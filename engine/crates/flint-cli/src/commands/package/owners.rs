@@ -8,14 +8,15 @@
 //! members, the script API the player declares (`flint_player::
 //! script_system()`, every module flint-cli's build has, which is all of
 //! them: it turns every player feature on), and the `flint` command tree
-//! (`Cli::command()`). A failure names the file, crate, module or command
+//! (`stock_command()`: the engine's and every package extension's this
+//! build has, #1553). A failure names the file, crate, module or command
 //! and the manifest key to put it under.
 //!
 //! In a lib test because the command tree is the crate's private `Cli`.
 //! CI's headless job runs it (`cargo test -p flint-cli --no-default-features
 //! --lib package::`).
 
-use flint_core::package::{Kind, Packages, MANIFEST_FILE, PACKAGES_DIR};
+use flint_core::package::{Kind, Package, Packages, MANIFEST_FILE, PACKAGES_DIR};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
@@ -42,6 +43,18 @@ pub struct SchemaFile {
     /// Spelled from the repo root: `schemas/components/light.toml`.
     pub path: String,
     pub items: Vec<(Kind, String)>,
+    /// Each component's fields it declares, as `<component>.<field>`: what
+    /// a `[provides] fields` entry is held to (#1581).
+    pub fields: Vec<String>,
+    /// Each scene table's fields that are open tables (`type = "table"`
+    /// with no `fields`), as `<table>.<field>`: a key under one is a field a
+    /// package may give its meaning (#1915: invert's
+    /// `post_process.styles.invert`).
+    pub open_tables: Vec<String>,
+    /// The items it extends (`extend = true`) rather than declares: in a
+    /// package's own folder, the kernel's table or component the package
+    /// adds fields to (#1955: contour's old flat keys in `[post_process]`).
+    pub extends: Vec<(Kind, String)>,
 }
 
 /// A workspace member: its folder (from the root) and its name.
@@ -64,6 +77,8 @@ pub struct Inventory {
     pub schemas: Vec<SchemaFile>,
     pub crates: Vec<Member>,
     pub script_modules: Vec<String>,
+    /// Each module's declared functions, by name (#1641).
+    pub script_functions: BTreeMap<String, BTreeSet<String>>,
     pub commands: Vec<Command>,
 }
 
@@ -96,6 +111,7 @@ pub fn schema_files(schemas: &Path, prefix: &str) -> Vec<SchemaFile> {
                     .parse()
                     .unwrap_or_else(|e| panic!("{spelled}: not TOML: {e}"));
                 let mut items = Vec::new();
+                let mut extends = Vec::new();
                 for (key, kind) in [
                     ("component", Kind::Component),
                     ("archetype", Kind::Archetype),
@@ -103,11 +119,47 @@ pub fn schema_files(schemas: &Path, prefix: &str) -> Vec<SchemaFile> {
                 ] {
                     if let Some(toml::Value::Table(t)) = table.get(key) {
                         items.extend(t.keys().map(|n| (kind, n.clone())));
+                        extends.extend(
+                            t.iter()
+                                .filter(|(_, s)| {
+                                    s.get("extend").and_then(|e| e.as_bool()) == Some(true)
+                                })
+                                .map(|(n, _)| (kind, n.clone())),
+                        );
+                    }
+                }
+                let mut fields = Vec::new();
+                if let Some(toml::Value::Table(components)) = table.get("component") {
+                    for (component, schema) in components {
+                        if let Some(declared) = schema.get("fields").and_then(|f| f.as_table()) {
+                            fields.extend(declared.keys().map(|f| format!("{component}.{f}")));
+                        }
+                    }
+                }
+                let mut open_tables = Vec::new();
+                if let Some(toml::Value::Table(tables)) = table.get("table") {
+                    for (name, schema) in tables {
+                        let Some(declared) = schema.get("fields").and_then(|f| f.as_table()) else {
+                            continue;
+                        };
+                        for (field, def) in declared {
+                            let open = def.get("type").and_then(|t| t.as_str()) == Some("table")
+                                && def.get("fields").is_none();
+                            if open {
+                                open_tables.push(format!("{name}.{field}"));
+                            }
+                            // A scene table's own field is one too (#1955:
+                            // `post_process.contour_width`)
+                            fields.push(format!("{name}.{field}"));
+                        }
                     }
                 }
                 out.push(SchemaFile {
                     path: spelled,
                     items,
+                    fields,
+                    open_tables,
+                    extends,
                 });
             }
         }
@@ -118,14 +170,16 @@ pub fn schema_files(schemas: &Path, prefix: &str) -> Vec<SchemaFile> {
 }
 
 /// The root manifest's `[workspace] members`, each with its package name.
+/// A `*` segment (`packages/*/crates/*`, a package's crates, #1554) is
+/// every folder there that holds a `Cargo.toml`, as cargo reads it.
 pub fn workspace_crates(root: &Path) -> Vec<Member> {
     let text = std::fs::read_to_string(root.join("Cargo.toml")).unwrap();
     let manifest: toml::Table = text.parse().unwrap();
     let members = manifest["workspace"]["members"].as_array().unwrap();
     members
         .iter()
-        .map(|m| {
-            let folder = m.as_str().unwrap();
+        .flat_map(|m| member_folders(root, m.as_str().unwrap()))
+        .map(|folder| {
             let file = format!("{folder}/Cargo.toml");
             let text =
                 std::fs::read_to_string(root.join(&file)).unwrap_or_else(|e| panic!("{file}: {e}"));
@@ -138,6 +192,43 @@ pub fn workspace_crates(root: &Path) -> Vec<Member> {
         .collect()
 }
 
+/// A `members` entry's folders, `/`-separated from `root`: itself, or for
+/// a glob every folder its `*` segments match that holds a `Cargo.toml`.
+fn member_folders(root: &Path, member: &str) -> Vec<String> {
+    if !member.contains('*') {
+        return vec![member.to_string()];
+    }
+    let mut found = vec![String::new()];
+    for segment in member.split('/') {
+        found = found
+            .into_iter()
+            .flat_map(|at| {
+                let join = |s: &str| {
+                    if at.is_empty() {
+                        s.to_string()
+                    } else {
+                        format!("{at}/{s}")
+                    }
+                };
+                if segment != "*" {
+                    return vec![join(segment)];
+                }
+                let mut subs: Vec<String> = std::fs::read_dir(root.join(&at))
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .filter(|e| e.path().is_dir())
+                    .map(|e| join(&e.file_name().to_string_lossy()))
+                    .collect();
+                subs.sort();
+                subs
+            })
+            .collect();
+    }
+    found.retain(|f| root.join(f).join("Cargo.toml").is_file());
+    found
+}
+
 /// Every module the script API declares, in declaration order.
 pub fn script_modules() -> Vec<String> {
     let listing = flint_player::script_system().api_listing();
@@ -146,6 +237,18 @@ pub fn script_modules() -> Vec<String> {
         if !out.iter().any(|m| m == entry.module) {
             out.push(entry.module.to_string());
         }
+    }
+    out
+}
+
+/// Every function the script API declares, by its module (#1641).
+pub fn script_functions() -> BTreeMap<String, BTreeSet<String>> {
+    let listing = flint_player::script_system().api_listing();
+    let mut out: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for entry in &listing.declared {
+        out.entry(entry.module.to_string())
+            .or_default()
+            .insert(entry.name.to_string());
     }
     out
 }
@@ -168,8 +271,7 @@ pub fn commands() -> Vec<Command> {
             })
             .collect()
     }
-    use clap::CommandFactory;
-    of(&crate::Cli::command(), "")
+    of(&crate::stock_command(), "")
 }
 
 impl Inventory {
@@ -186,6 +288,7 @@ impl Inventory {
             schemas,
             crates: workspace_crates(&root),
             script_modules: script_modules(),
+            script_functions: script_functions(),
             commands: commands(),
         }
     }
@@ -197,6 +300,21 @@ fn folder_of(path: &str) -> &str {
     path.strip_prefix(&format!("{PACKAGES_DIR}/"))
         .and_then(|rest| rest.split('/').next())
         .unwrap_or(KERNEL)
+}
+
+/// `(package, with)` for a file of a package's part with another
+/// (#1863): `packages/<package>/schemas/with/<with>/..`.
+fn with_part_of(path: &str) -> Option<(&str, &str)> {
+    let rest = path.strip_prefix(&format!("{PACKAGES_DIR}/"))?;
+    let mut parts = rest.split('/');
+    let package = parts.next()?;
+    let schemas = parts.next()?;
+    let with = parts.next()?;
+    let other = parts.next()?;
+    (schemas == flint_core::project::PACKAGE_SCHEMAS_DIR
+        && with == flint_core::project::WITH_PARTS_DIR
+        && parts.next().is_some())
+    .then_some((package, other))
 }
 
 /// The schema folder of a package, as the tree spells it.
@@ -270,10 +388,39 @@ pub fn problems(packages: &Packages, inv: &Inventory) -> Vec<String> {
                 file_owners.into_iter().collect::<Vec<_>>().join(" and ")
             ));
         } else if let Some(owner) = file_owners.first() {
+            // A package's part with another's (#1863): the other's items,
+            // extended, in a folder the resolver brings only with both
+            if let Some((package, with)) = with_part_of(&file.path) {
+                let declared_with = packages
+                    .packages
+                    .iter()
+                    .any(|p| p.name == package && p.with.contains_key(with));
+                if with != *owner {
+                    out.push(format!(
+                        "{}: its items are {owner}'s, and the file is in {package}'s part with \
+                         {with}: a part with {with} extends only {with}'s",
+                        file.path
+                    ));
+                } else if !declared_with {
+                    out.push(format!(
+                        "{}: {package}'s manifest has no [with.{with}], so this part is \
+                         nobody's: add the table, or move the file",
+                        file.path
+                    ));
+                }
+                continue;
+            }
             // In its package's folder (#1332): what a game leaves out has
             // to be a folder it can leave out
             let folder = folder_of(&file.path);
-            if folder != *owner {
+            // A package's part of a kernel item (#1955): a file that only
+            // extends the kernel's tables or components, in the package's
+            // own folder, which a game leaving the package out leaves out
+            // with it. Its fields are claimed in the manifest's `fields`
+            let kernels_extended = *owner == KERNEL
+                && folder != KERNEL
+                && file.items.iter().all(|item| file.extends.contains(item));
+            if folder != *owner && !kernels_extended {
                 out.push(format!(
                     "{}: its items are {owner}'s, and the file is in {}: move it to {}",
                     file.path,
@@ -287,6 +434,10 @@ pub fn problems(packages: &Packages, inv: &Inventory) -> Vec<String> {
     // Crates
     let mut crate_names: BTreeSet<&str> = BTreeSet::new();
     for member in &inv.crates {
+        // A game's launcher `flint build` wrote (#1562): gitignored, a game's
+        if member.manifest.starts_with("launch/") {
+            continue;
+        }
         crate_names.insert(&member.name);
         if NO_PACKAGE_CRATES.iter().any(|(n, _)| *n == member.name) {
             if !owners(Kind::Crate, &member.name).is_empty() {
@@ -350,19 +501,108 @@ pub fn problems(packages: &Packages, inv: &Inventory) -> Vec<String> {
 
     // What a manifest lists that the tree lacks
     let modules: BTreeSet<&str> = inv.script_modules.iter().map(String::as_str).collect();
+    // A flag line's flag on its command, in the stock tree (#1572): one a
+    // package adds there, or one the command declares for a package
+    let tree = crate::stock_command();
+    let has_flag = |line: &str| {
+        let Some(line) = flint_core::package::FlagLine::parse(line) else {
+            return false;
+        };
+        let Some(command) = line
+            .command
+            .iter()
+            .try_fold(&tree, |at, word| at.find_subcommand(word))
+        else {
+            return false;
+        };
+        let long = line.flag.trim_start_matches("--");
+        command.get_arguments().any(|a| a.get_long() == Some(long))
+    };
+    // A spec pattern names files the tree holds (#1595): the frozen scenes'
+    // specs, the packages' own
+    let has_spec = |pattern: &str| {
+        let Some(ending) = flint_core::package::spec_ending(pattern) else {
+            return false;
+        };
+        ["tests/fixtures", "packages"]
+            .iter()
+            .any(|dir| holds_file_ending(&repo().join(dir), ending))
+    };
+    // A field entry names a field its component's schema declares (#1581)
+    let fields: BTreeSet<&str> = inv
+        .schemas
+        .iter()
+        .flat_map(|s| s.fields.iter().map(String::as_str))
+        .collect();
+    // ... or, for a family (`terrain.grass.*`, #1896), at least one
+    // ... or a key of a scene table's open table (`post_process.styles.x`,
+    // a style package's table, #1915)
+    let open_tables: BTreeSet<&str> = inv
+        .schemas
+        .iter()
+        .flat_map(|s| s.open_tables.iter().map(String::as_str))
+        .collect();
+    let has_field = |entry: &str| {
+        fields.contains(entry)
+            || fields
+                .iter()
+                .any(|f| flint_core::package::field_names(entry, f))
+            || open_tables.iter().any(|t| {
+                entry
+                    .strip_prefix(t)
+                    .and_then(|rest| rest.strip_prefix('.'))
+                    .is_some_and(|key| !key.is_empty() && !key.contains('.'))
+            })
+    };
     for p in &packages.packages {
         let file = flint_core::project::shown(&p.file);
+        out.extend(script_function_problems(p, &file, inv));
+        // ... of a component another package owns, the kernel, one it
+        // requires or one it has a part with (`[with.terrain]`: the
+        // grass's `terrain.grass.*`, #1896): its own component's fields
+        // are its already, and a field of one it neither brings nor works
+        // with could be written where nothing of it reads them
+        for entry in &p.provides.fields {
+            let Some((component, _)) = flint_core::package::field_of(entry) else {
+                continue;
+            };
+            match packages.owner(Kind::Component, component) {
+                Some(owner) if owner.name == p.name => out.push(format!(
+                    "{file}: provides.fields lists `{entry}`, of its own component: \
+                     its components' fields are its already"
+                )),
+                Some(owner)
+                    if owner.tier != flint_core::package::Tier::Kernel
+                        && !p.requires.contains_key(&owner.name)
+                        && !p.with.contains_key(&owner.name) =>
+                {
+                    out.push(format!(
+                        "{file}: provides.fields lists `{entry}`, and `{component}` is the \
+                         `{}` package's, which it neither requires nor has a `[with]` part for",
+                        owner.name
+                    ))
+                }
+                _ => {}
+            }
+        }
         for kind in Kind::ALL {
             let there: &dyn Fn(&str) -> bool = match kind {
                 Kind::Crate => &|i| crate_names.contains(i),
                 Kind::ScriptModule => &|i| modules.contains(i),
                 Kind::Command => &|i| paths.contains(i),
+                Kind::Flag => &has_flag,
+                Kind::Spec => &has_spec,
+                Kind::Field => &has_field,
+                Kind::ModelPart => &|i| flint_core::package::MODEL_PARTS.contains(&i),
+                // Held to the package's own modules below, both ways
+                Kind::ScriptFunction => &|_| true,
                 _ => &|i| declared.get(&kind).is_some_and(|s| s.contains(i)),
             };
             for item in p.provides.of(kind) {
                 // The script API is this build's: a package the binary was
-                // built without has no modules in it to find (#1333)
-                let unbuilt = kind == Kind::ScriptModule
+                // built without has no modules in it to find (#1333), nor
+                // commands, once it registers them itself (#1553)
+                let unbuilt = matches!(kind, Kind::ScriptModule | Kind::Command | Kind::Flag)
                     && !p
                         .features
                         .iter()
@@ -378,6 +618,76 @@ pub fn problems(packages: &Packages, inv: &Inventory) -> Vec<String> {
         }
     }
     out
+}
+
+/// `[provides] script_functions` against the functions `p`'s own script
+/// modules declare (#1641), both ways: a flint built without the package
+/// knows a call of one as the package's by this list alone. The kernel's
+/// lists none (it is in every build), and a package this build lacks has
+/// no modules in the API to hold its list to.
+fn script_function_problems(p: &Package, file: &str, inv: &Inventory) -> Vec<String> {
+    let listed: BTreeSet<&str> = p
+        .provides
+        .script_functions
+        .iter()
+        .map(String::as_str)
+        .collect();
+    if p.tier == flint_core::package::Tier::Kernel {
+        return listed
+            .iter()
+            .map(|f| {
+                format!(
+                    "{file}: provides.script_functions lists `{f}`: the kernel is in every \
+                     build, so its functions need no list"
+                )
+            })
+            .collect();
+    }
+    if !p
+        .features
+        .iter()
+        .all(|f| crate::commands::absent::built_with(f))
+    {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut declared: BTreeSet<&str> = BTreeSet::new();
+    for module in &p.provides.script_modules {
+        for f in inv.script_functions.get(module).into_iter().flatten() {
+            declared.insert(f);
+            if !listed.contains(f.as_str()) {
+                out.push(format!(
+                    "{file}: its script module `{module}` declares `{f}`, which \
+                     provides.script_functions doesn't list: a flint without `{}` would call \
+                     it an unknown function",
+                    p.name
+                ));
+            }
+        }
+    }
+    for f in listed.difference(&declared) {
+        out.push(format!(
+            "{file}: provides.script_functions lists `{f}`, which none of its script modules \
+             ({}) declares",
+            p.provides.script_modules.join(", ")
+        ));
+    }
+    out
+}
+
+/// Whether a file under `dir`, at any depth, is named with `ending`.
+fn holds_file_ending(dir: &Path, ending: &str) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    entries.flatten().any(|e| {
+        let path = e.path();
+        if path.is_dir() {
+            holds_file_ending(&path, ending)
+        } else {
+            e.file_name().to_string_lossy().ends_with(ending)
+        }
+    })
 }
 
 /// The `[features]` names of a crate's manifest, by its folder.
@@ -431,7 +741,7 @@ fn every_item_of_the_tree_has_exactly_one_package() {
 }
 
 /// The counts ADR 0136 decision 7 surveyed on 2026-11-24, so an inventory
-/// that read nothing can't pass.
+/// that read nothing can't pass; the script modules against the manifests.
 #[test]
 fn the_inventory_sees_the_whole_tree() {
     let inv = Inventory::of_repo();
@@ -447,27 +757,35 @@ fn the_inventory_sees_the_whole_tree() {
     assert!(count(Kind::SceneTable) >= 7);
     assert!(inv.crates.len() >= 34, "{}", inv.crates.len());
     assert!(inv.commands.len() >= 26);
-    // The script API is this build's player's: a package's modules are
-    // there exactly when flint-cli was built with it (#1333). `music` is
-    // flint-script's, declared in every build.
-    assert!(inv.script_modules.len() >= 38, "{:?}", inv.script_modules);
-    for (module, package) in [
-        ("living", "living"),
-        ("wooze", "living"),
-        ("debug", "living"),
-        ("conducted", "rhythm"),
-        ("music", "engine"),
-    ] {
-        let built = package == "engine" || crate::commands::absent::built_with(package);
-        assert_eq!(
-            inv.script_modules.iter().any(|m| m == module),
-            built,
-            "{module}"
-        );
+    // The script API is this build's player's (#1333): each module a
+    // manifest lists is there exactly when flint-cli was built with its
+    // package, the kernel's always. Read from the manifests, so a module
+    // that moves into a package moves here with it: a hand-kept count went
+    // stale with every move (#1719, #1872, #1741: 30, 28, 27). With
+    // `every_item_of_the_tree_has_exactly_one_package` (each module has an
+    // owner) the inventory is exactly the built packages' modules.
+    let packages = engine_packages();
+    let kernel = packages.get(KERNEL).expect("the kernel's manifest");
+    assert!(
+        kernel.provides.script_modules.len() >= 20,
+        "{:?}",
+        kernel.provides.script_modules
+    );
+    let mut wrong = Vec::new();
+    for package in &packages.packages {
+        let built = super::is_built(package);
+        for module in &package.provides.script_modules {
+            if inv.script_modules.contains(module) != built {
+                wrong.push(format!(
+                    "`{module}` ({}'s, {}built) is {}in the script API",
+                    package.name,
+                    if built { "" } else { "not " },
+                    if built { "not " } else { "" },
+                ));
+            }
+        }
     }
-    if cfg!(all(feature = "living", feature = "rhythm")) {
-        assert!(inv.script_modules.len() >= 44, "{:?}", inv.script_modules);
-    }
+    assert!(wrong.is_empty(), "{wrong:#?}\n{:?}", inv.script_modules);
 }
 
 #[test]
@@ -526,10 +844,16 @@ fn a_schema_file_outside_its_packages_folder_fails_naming_where_it_goes() {
     inv.schemas.push(SchemaFile {
         path: "schemas/components/living_prop.toml".into(),
         items: living.items.clone(),
+        fields: living.fields.clone(),
+        open_tables: Vec::new(),
+        extends: Vec::new(),
     });
     inv.schemas.push(SchemaFile {
         path: "packages/music/schemas/components/transform.toml".into(),
         items: vec![(Kind::Component, "transform".into())],
+        fields: Vec::new(),
+        open_tables: Vec::new(),
+        extends: Vec::new(),
     });
     let found = problems(&engine_packages(), &inv);
     assert_eq!(
@@ -571,6 +895,66 @@ fn a_crate_no_package_owns_fails_naming_its_manifest() {
     assert_eq!(read[0].manifest, "crates/flint-zebra/Cargo.toml");
     assert_eq!(read[0].name, "flint-zebra");
     let _ = std::fs::remove_dir_all(&tmp);
+
+    // A package's crate joins through the glob (#1555), and a package
+    // folder with no crates/ adds nothing
+    let tmp = scratch("glob");
+    std::fs::create_dir_all(tmp.join("packages/zebra/crates/flint-zebra")).unwrap();
+    std::fs::create_dir_all(tmp.join("packages/quiet")).unwrap();
+    std::fs::write(
+        tmp.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"packages/*/crates/*\"]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        tmp.join("packages/zebra/crates/flint-zebra/Cargo.toml"),
+        "[package]\nname = \"flint-zebra\"\n",
+    )
+    .unwrap();
+    let read = workspace_crates(&tmp);
+    assert_eq!(read.len(), 1);
+    assert_eq!(
+        read[0].manifest,
+        "packages/zebra/crates/flint-zebra/Cargo.toml"
+    );
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn a_packages_script_functions_are_its_modules_functions_exactly() {
+    // The physics package, as any build with it sees it: one function its
+    // module gained that the manifest doesn't list, one listed that no
+    // module of it declares (#1641)
+    let mut packages = engine_packages();
+    if !super::is_built(packages.get("physics").unwrap()) {
+        return;
+    }
+    let mut inv = Inventory::of_repo();
+    inv.script_functions
+        .get_mut("physics")
+        .unwrap()
+        .insert("zebra_force".into());
+    let physics = packages
+        .packages
+        .iter_mut()
+        .find(|p| p.name == "physics")
+        .unwrap();
+    physics
+        .provides
+        .script_functions
+        .push("set_position".into());
+    let found = problems(&packages, &inv);
+    let wanted = [
+        "packages/physics/package.toml: its script module `physics` declares `zebra_force`, \
+             which provides.script_functions doesn't list: a flint without `physics` would call \
+             it an unknown function",
+        "packages/physics/package.toml: provides.script_functions lists `set_position`, \
+             which none of its script modules (physics, physics_2d, nav) declares",
+    ];
+    assert_eq!(found.len(), wanted.len(), "{found:#?}");
+    for (found, want) in found.iter().zip(wanted) {
+        assert!(found.ends_with(want), "{found:?} is not {want:?}");
+    }
 }
 
 #[test]
@@ -613,13 +997,61 @@ fn an_item_two_packages_claim_or_one_the_tree_lacks_fails() {
     living.provides.commands.push("music".into());
     living.provides.crates.push("flint-gone".into());
     let found = problems(&packages, &Inventory::of_repo());
-    for want in [
+    let mut wanted = vec![
         "schemas/components/transform.toml: the component `transform` is provided by engine and living: an item has one owner",
-        "`flint music validate`: provided by `music`, and `flint music` above it by `living`: a command has one owner",
         "packages/living/package.toml: provides.crates lists `flint-gone`, and the tree has no crate of that name",
-    ] {
+    ];
+    // `flint music` is the music package's extension (#1555): a flint
+    // built without it has no such command to claim
+    if crate::commands::absent::built_with("music") {
+        wanted.push(
+            "`flint music validate`: provided by `music`, and `flint music` above it by `living`: a command has one owner",
+        );
+    }
+    for want in wanted {
         assert!(
             found.iter().any(|f| f.ends_with(want) || f == want),
+            "missing {want:?} in {found:#?}"
+        );
+    }
+}
+
+/// #1581: a `[provides] fields` entry names a field its component's
+/// schema declares, of a component a package it requires owns.
+#[test]
+fn a_field_entry_is_a_declared_field_of_a_required_packages_component() {
+    let inv = Inventory::of_repo();
+    assert!(problems(&engine_packages(), &inv).is_empty());
+    let mut packages = engine_packages();
+    let rhythm = packages
+        .packages
+        .iter_mut()
+        .find(|p| p.name == "rhythm")
+        .unwrap();
+    rhythm.provides.fields.push("music_session.chrat".into());
+    rhythm.provides.fields.push("living_prop.pose_ring".into());
+    let music = packages
+        .packages
+        .iter_mut()
+        .find(|p| p.name == "music")
+        .unwrap();
+    music.provides.fields.push("music_session.events".into());
+    // A family names at least one field (#1896)
+    let grass = packages
+        .packages
+        .iter_mut()
+        .find(|p| p.name == "grass")
+        .unwrap();
+    grass.provides.fields.push("terrain.gras.*".into());
+    let found = problems(&packages, &inv);
+    for want in [
+        "packages/rhythm/package.toml: provides.fields lists `music_session.chrat`, and the tree has no field of that name",
+        "packages/rhythm/package.toml: provides.fields lists `living_prop.pose_ring`, and `living_prop` is the `living` package's, which it neither requires nor has a `[with]` part for",
+        "packages/grass/package.toml: provides.fields lists `terrain.gras.*`, and the tree has no field of that name",
+        "packages/music/package.toml: provides.fields lists `music_session.events`, of its own component: its components' fields are its already",
+    ] {
+        assert!(
+            found.iter().any(|f| f.ends_with(want)),
             "missing {want:?} in {found:#?}"
         );
     }
@@ -672,17 +1104,10 @@ fn the_build_features_are_the_players_and_bring_what_they_require() {
 /// flint-cli builds each package the manifests name (#1333): its own
 /// feature of that name turns flint-player's on, every crate the package
 /// provides that flint-cli names is optional and turned on by it, and
-/// `flint package list --built` knows the feature. `debug-hud` is the one
-/// the CLI always has.
+/// `flint package list --built` knows the feature. No package is in every
+/// build: `debug-hud` was, until its widgets moved to the kernel (#1583).
 #[test]
 fn flint_cli_has_each_packages_feature_and_forwards_it() {
-    const ALWAYS: &[&str] = &["debug-hud"];
-    // A package's crate flint-cli still links in every build, and the
-    // ticket that frees it. The test fails once it's optional, to remove it.
-    const LINKED_ANYWAY: &[(&str, &str)] = &[(
-        "flint-procgen",
-        "#1516: flint-viewer links it for the [living] and [wooze] tables",
-    )];
     let player = features_of("flint-player");
     let cli = features_of("flint-cli");
     let manifest: toml::Table = std::fs::read_to_string(repo().join("crates/flint-cli/Cargo.toml"))
@@ -693,15 +1118,10 @@ fn flint_cli_has_each_packages_feature_and_forwards_it() {
     for p in &engine_packages().packages {
         for feature in &p.features {
             assert!(
-                crate::commands::absent::BUILT_FEATURES
-                    .iter()
-                    .any(|(f, _)| f == feature),
+                crate::commands::absent::built_features().any(|(f, _)| f == feature),
                 "absent::BUILT_FEATURES has no `{feature}`"
             );
-            if ALWAYS.contains(&feature.as_str()) {
-                assert!(crate::commands::absent::built_with(feature));
-                continue;
-            }
+
             let on = cli
                 .get(feature)
                 .unwrap_or_else(|| panic!("flint-cli has no `{feature}` feature"));
@@ -717,20 +1137,11 @@ fn flint_cli_has_each_packages_feature_and_forwards_it() {
                     continue;
                 };
                 let optional = dep.get("optional").and_then(|o| o.as_bool()) == Some(true);
-                match LINKED_ANYWAY.iter().find(|(k, _)| k == krate) {
-                    Some((_, why)) => {
-                        assert!(
-                            !optional,
-                            "`{krate}` is optional now: take it out of LINKED_ANYWAY ({why})"
-                        );
-                        continue;
-                    }
-                    None => assert!(
-                        optional,
-                        "flint-cli links `{krate}` ({}'s) in every build",
-                        p.name
-                    ),
-                }
+                assert!(
+                    optional,
+                    "flint-cli links `{krate}` ({}'s) in every build",
+                    p.name
+                );
                 let dep_on = format!("dep:{krate}");
                 let reached = std::iter::once(feature.as_str())
                     .chain(on.iter().map(String::as_str))

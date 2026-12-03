@@ -1,6 +1,6 @@
 //! Script-driven UI rendering via egui layer painter.
 
-use super::fonts::{resolve_font_id, text_layout_job};
+use super::fonts::{resolve_font_id, text_layout_job, warn_missing_glyphs};
 use super::text_halo::{stamp_offsets, wants_halo, HaloSpec, TextHalos};
 use flint_script::context::{DrawCommand, DrawItem};
 use flint_script::draw2d::{ring_indices, ring_points, ring_steps};
@@ -17,6 +17,35 @@ pub(super) fn to_color32(c: &[f32; 4]) -> egui::Color32 {
         (c[2] * 255.0) as u8,
         (c[3] * 255.0) as u8,
     )
+}
+
+/// A HUD sprite's picture as egui takes it: premultiplied in display values
+/// (#958), and no side past `max_side`, the context's `max_texture_side`,
+/// which egui panics on (#1838). A bigger picture is scaled down to fit,
+/// keeping its shape, with a warning: a sprite is drawn into the rect its
+/// draw command names with UVs from 0 to 1, so it lands where it did, only
+/// softer. The window and `flint render --scripts` both load through it.
+pub(super) fn sprite_image(
+    name: &str,
+    rgba: image::RgbaImage,
+    max_side: usize,
+) -> egui::ColorImage {
+    let (w, h) = rgba.dimensions();
+    let longest = w.max(h) as usize;
+    let rgba = if longest > max_side && max_side > 0 {
+        let scale = max_side as f64 / longest as f64;
+        let fit = |side: u32| ((side as f64 * scale).round() as u32).clamp(1, max_side as u32);
+        let (fw, fh) = (fit(w), fit(h));
+        tracing::warn!(
+            "UI sprite '{name}' is {w}x{h}, past this GPU's {max_side} px texture side: \
+             drawn from a {fw}x{fh} copy"
+        );
+        image::imageops::resize(&rgba, fw, fh, image::imageops::FilterType::Triangle)
+    } else {
+        rgba
+    };
+    let (w, h) = rgba.dimensions();
+    egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], rgba.as_raw())
 }
 
 fn pos2(p: &[f32; 2]) -> egui::Pos2 {
@@ -110,6 +139,7 @@ pub(super) fn render_draw_commands(
                     _ => egui::Align2::LEFT_TOP,
                 };
                 let font_id = resolve_font_id(*size, font.as_deref(), ui_fonts, ui_fonts_warned);
+                warn_missing_glyphs(ctx, "draw_text", text, &font_id, ui_fonts_warned);
                 let main = to_color32(color);
                 // Galleys bake their section colour, so shadow / stroke /
                 // main each get their own (the galley cache makes repeats

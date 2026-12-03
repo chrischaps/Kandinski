@@ -64,6 +64,9 @@ pub struct PlayOptions {
     pub seed: Option<u64>,
     /// Stop game time here (`?hold_at=`).
     pub hold_at: Option<f64>,
+    /// The first scene opens this many game seconds in (`--prewarm`,
+    /// `?prewarm=`, #1760), over its `[scene] prewarm`.
+    pub prewarm: Option<f64>,
     /// Which refreshes are drawn (`?fps=`). `None` keeps the player's.
     pub frame_rate: Option<FrameRateSetting>,
     /// The perf readout: `Some(gpu)` shows it, timing the GPU when true
@@ -71,6 +74,13 @@ pub struct PlayOptions {
     pub perf: Option<bool>,
     /// The old mix, every sound on kira spatial tracks (`?mix=old`, #138).
     pub old_mix: bool,
+    /// A shading mode or a package's debug view from the first frame
+    /// (`--debug-mode`, `?debug_mode=`, #1770): `physics` draws every
+    /// collider, joint and contact.
+    pub debug_mode: Option<flint_package::debug_view::DebugChoice>,
+    /// HDR output (`?hdr_output=on`, #1356): a browser's extended canvas,
+    /// Chrome only. `None` leaves the launch's (`--hdr-output`) as it is.
+    pub hdr_output: Option<flint_render::HdrWish>,
 }
 
 impl Default for PlayOptions {
@@ -94,9 +104,12 @@ impl Default for PlayOptions {
             frame_step: None,
             seed: None,
             hold_at: None,
+            prewarm: None,
             frame_rate: None,
             perf: None,
             old_mix: false,
+            debug_mode: None,
+            hdr_output: None,
         }
     }
 }
@@ -124,6 +137,11 @@ impl PlayOptions {
         launch.save_dir = self.save_dir;
         launch.pass_knobs = self.pass_knobs;
         launch.hold_at = self.hold_at;
+        launch.prewarm = self.prewarm;
+        launch.debug_mode = self.debug_mode;
+        if self.hdr_output.is_some() {
+            launch.hdr_output = self.hdr_output;
+        }
         if self.procgen_defer {
             launch.procgen_mode = ProcGenMode::Deferred;
         }
@@ -136,7 +154,17 @@ impl PlayOptions {
         if let Some(gpu) = self.perf {
             app.enable_perf(gpu);
         }
-        app.audio.set_old_mix(self.old_mix);
+        if let Some(sound) = app.sound() {
+            sound.set_old_mix(self.old_mix);
+        }
+    }
+
+    /// Read a `--debug-mode` word: a shading mode, or a debug view a
+    /// package of this run registered. The error lists every name.
+    pub fn read_debug_mode(&mut self, word: &str) -> Result<(), String> {
+        let views = crate::packages::registry().debug_views();
+        self.debug_mode = Some(flint_package::debug_view::choose(word, views)?);
+        Ok(())
     }
 
     /// Read a render scale word over `base` (the host's default: the
@@ -156,11 +184,13 @@ impl PlayOptions {
 
     /// Keep quality settings, `key=value,...`. A setting that doesn't read
     /// is the error (the first of them); the string is kept either way, so
-    /// a host that plays on anyway applies the ones that do.
+    /// a host that plays on anyway applies the ones that do. A render
+    /// feature's `<package>.<key>` (#1783) is the renderer's to know, so it
+    /// is judged once the renderer exists (`startup_quality`), not here.
     pub fn read_quality(&mut self, value: &str) -> Result<(), String> {
         self.quality = value.to_string();
         let errors = flint_render::QualitySettings::default().apply_str(value);
-        match errors.first() {
+        match errors.iter().find(|e| !e.is_unknown_feature_key()) {
             Some(e) => Err(e.to_string()),
             None => Ok(()),
         }
@@ -227,6 +257,17 @@ impl PlayOptions {
                 said("touch", v, e);
             }
         }
+        if let Some(v) = query.get("debug_mode") {
+            if let Err(e) = options.read_debug_mode(v) {
+                said("debug_mode", v, e);
+            }
+        }
+        if let Some(v) = query.get("hdr_output") {
+            match flint_render::HdrWish::parse(v) {
+                Some(wish) => options.hdr_output = Some(wish),
+                None => said("hdr_output", v, "on, force or off".into()),
+            }
+        }
         if let Some(v) = query.get("frame_step") {
             match secs(v).filter(|s| *s > 0.0) {
                 Some(s) => options.frame_step = Some(s),
@@ -243,6 +284,12 @@ impl PlayOptions {
             match secs(v) {
                 Some(s) => options.hold_at = Some(s),
                 None => said("hold_at", v, "seconds, 0 or more".into()),
+            }
+        }
+        if let Some(v) = query.get("prewarm") {
+            match secs(v) {
+                Some(s) => options.prewarm = Some(s),
+                None => said("prewarm", v, "seconds, 0 or more".into()),
             }
         }
         if let Some(v) = query.get("fps") {
@@ -276,8 +323,8 @@ impl PlayOptions {
 /// (a user style registers later); anything else that doesn't parse is the
 /// error. Also clap's check of `--style`.
 pub fn check_style_word(word: &str) -> Result<(), String> {
-    use flint_render::stylize::{StyleRegistry, StyleSpec};
-    match StyleSpec::parse(word, &StyleRegistry::new()) {
+    use flint_render::stylize::StyleSpec;
+    match StyleSpec::parse(word, &crate::packages::base_styles(None)) {
         Ok(_) => Ok(()),
         Err(e) if e.starts_with("unknown style") => Ok(()),
         Err(e) => Err(e),
@@ -379,13 +426,14 @@ mod tests {
             None,
         );
         options.apply(&mut app);
+        let old_mix = app.sound().is_some_and(|s| s.old_mix());
         format!(
             "{:?}\ntouch {:?}\nframe step {:?}\nscript timing {}\nold mix {}",
             app.launch,
             app.input.touch_controls().mode(),
             app.core.clock.frame_step,
             app.core.script.timing(),
-            app.audio.engine.old_mix(),
+            old_mix,
         )
     }
 

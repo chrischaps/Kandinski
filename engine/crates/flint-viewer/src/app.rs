@@ -2,7 +2,10 @@
 //! Supports an optional spline editor mode for interactive track editing.
 
 use crate::edits::FieldEdits;
-use crate::field_clocks::{field_of, FieldClocks, SceneField};
+use flint_package::bind::{BindCtx, SceneBinders, SceneGround};
+// Living props' tables, checked and the preset `[wooze]` names filled in
+// (#686), by the living package when the build has it (#1558)
+use crate::field_clocks::{field_of, settle, FieldClocks, SceneField};
 use crate::host::{self, Editor, Flow, Gpu, HostOptions, InitCx, Target, Tick};
 use crate::panels::transform_gizmo::apply_gizmo_delta;
 use crate::panels::{
@@ -215,9 +218,7 @@ pub fn viewer(
     // A failure names the file (#1044)
     let (world, mut scene_file) =
         load_scene(scene_path, &registry).with_context(|| load_failed(scene_path))?;
-    // Living props' tables: checked, and the preset [wooze] names filled in (#686)
-    flint_procgen::settle_scene(&mut scene_file, std::path::Path::new(scene_path))
-        .with_context(|| load_failed(scene_path))?;
+    settle(&mut scene_file, Path::new(scene_path)).with_context(|| load_failed(scene_path))?;
     // Its entities and files are said in one line once its models are
     // loaded too (`say_loaded`, at the end of `initialize`)
 
@@ -313,8 +314,7 @@ pub fn track_editor(
     let binding = scene_binding(scene_path);
     let (world, mut scene_file) =
         load_scene(scene_path, &registry).with_context(|| load_failed(scene_path))?;
-    flint_procgen::settle_scene(&mut scene_file, std::path::Path::new(scene_path))
-        .with_context(|| load_failed(scene_path))?;
+    settle(&mut scene_file, Path::new(scene_path)).with_context(|| load_failed(scene_path))?;
 
     let state = Arc::new(Mutex::new(ViewerState {
         world,
@@ -393,6 +393,12 @@ pub struct ViewerApp {
 
     // Editor mode (None = standard viewer)
     editor: Option<SplineEditor>,
+    /// The editor's `revision` the track was last swept at (#1441): a
+    /// frame whose points moved since sweeps the edited spline again.
+    swept_revision: u64,
+    /// When the last of those sweeps ended and what it took, which paces
+    /// the sweeps while a handle is dragged.
+    last_sweep: Option<(Instant, Duration)>,
 
     // Undo/redo
     undo_stack: UndoStack,
@@ -441,7 +447,7 @@ pub struct ViewerApp {
     // Rendering & Effects menu (F4, ADR 0053): the consolidated render/post
     // debug controls, shared with the player. `open` tracked viewer-side so
     // the egui Window can own a close button.
-    render_panel: flint_debug_ui::RenderDebugPanel,
+    render_panel: flint_widgets::RenderDebugPanel,
     render_panel_open: bool,
 
     /// `--style name[:key=value,...]` words (#328), written over the
@@ -465,8 +471,10 @@ pub struct ViewerApp {
 
     // Live particles (ADR 0068): the viewer steps the same ParticleSystem the
     // player uses, so inspector edits to particle_emitter / particle_effect
-    // components show immediately. Controls live in the F4 menu.
-    particles: flint_particles::ParticleSystem,
+    // components show immediately. Controls live in the F4 menu. The
+    // particles package's (#1622, `flint_package::particles::Particles` on
+    // the command line): `None` in a viewer without it, which draws none.
+    particles: Option<Box<dyn flint_package::particles::ParticleSource>>,
     show_particles: bool,
     particles_paused: bool,
     particle_speed: f32,
@@ -514,6 +522,19 @@ impl Default for LoadSummary {
 
 /// The style settings a scene authors: its `[post_process.styles]`, or
 /// none (every style off) when it has no `[post_process]` block.
+/// The scene's effects registered, then its emitters found (ADR 0068), as
+/// the player loads them.
+fn load_particles(
+    particles: &mut dyn flint_package::particles::ParticleSource,
+    project: &flint_core::project::Project,
+    scene_path: &str,
+    world: &FlintWorld,
+) {
+    if let Err(e) = particles.load(project, scene_path, world) {
+        tracing::warn!(target: "viewer", "particles: {e}");
+    }
+}
+
 /// The folder a scene file sits in.
 fn scene_dir_of(scene_path: &str) -> &Path {
     Path::new(scene_path)
@@ -558,7 +579,15 @@ impl SceneWatch {
 /// from, #265, ADR 0114; nothing of a last load; its `[environment]`
 /// levers; its terrain, masked when styled, and its grass, a grass_ground's
 /// over a terrain's, #332), then its models. The viewer loaded no terrain
-/// and read no `[environment]` before.
+/// and read no `[environment]` before. The terrain is the terrain package's
+/// to build (#1615, #1623): its scene binder runs right after the bind, as
+/// in the player and `flint render`, one of `binders` (the CLI's, from
+/// [`scene_binders`]) for each package the scene's `[packages]` lets in.
+/// Last, its `spline_mesh`es are swept (#1441), as the player and `flint
+/// render` sweep them, the colliders dropped (the viewer runs no physics);
+/// the track editor's spline along the points it holds (`held`), so a
+/// reload keeps unsaved edits on screen.
+#[allow(clippy::too_many_arguments)]
 fn stage_scene(
     renderer: &mut SceneRenderer,
     device: &wgpu::Device,
@@ -566,13 +595,80 @@ fn stage_scene(
     state: &mut ViewerState,
     binding: SceneBinding,
     config: &ModelLoadConfig,
-) -> flint_render::BoundScene {
+    binders: &SceneBinders,
+    held: Option<flint_render::HeldSpline>,
+) -> (flint_render::BoundScene, Option<SceneGround>) {
     let binding = binding
         .with_environment(state.environment.as_ref())
         .with_archetypes(&state.registry);
-    let bound = renderer.bind_scene(device, queue, &state.world, &binding);
+    let mut bound = renderer.bind_scene(device, queue, &state.world, &binding);
+    let ground = binders.bind(
+        state.registry.packages(),
+        &mut BindCtx {
+            gpu: flint_package::assets::Gpu {
+                renderer: &mut *renderer,
+                device,
+                queue,
+            },
+            world: &mut state.world,
+            bound: &mut bound,
+            // The viewer is a look at everything (#1889)
+            focus: None,
+        },
+    );
     model_loader::load_models_from_world(&mut state.world, renderer, device, queue, config);
-    bound
+    flint_render::load_scene_splines_holding(
+        &state.scene_path,
+        &mut state.world,
+        renderer,
+        device,
+        queue,
+        held,
+    );
+    (bound, ground)
+}
+
+/// The run's points: what the CLI registered from the player's registry
+/// (`flint_package::cli::points()`), or none. A unit test's are the test
+/// run's (`binding_tests::run_points`), made before anything reads them,
+/// since no launcher made any.
+pub(crate) fn run_points() -> &'static flint_package::cli::Points {
+    #[cfg(test)]
+    return flint_package::cli::points_or(binding_tests::run_points);
+    #[cfg(not(test))]
+    flint_package::cli::points()
+}
+
+/// The packages' scene binders (#1623): the run's points' ([`run_points`]),
+/// or none.
+fn scene_binders() -> SceneBinders {
+    run_points()
+        .get::<SceneBinders>()
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// The styles the viewer draws with before a scene's user styles go over
+/// them (ADR 0143 decision 5, #1915): the kernel's and the style packages'
+/// the run registered, which the CLI's points carry from the player's
+/// registry, with their looks handed to the look search. The viewer names
+/// no style package.
+pub(crate) fn base_styles() -> flint_render::stylize::StyleRegistry {
+    let styles = flint_package::styles::PackageStyles::of_points(run_points());
+    static LOOKS: std::sync::Once = std::sync::Once::new();
+    LOOKS.call_once(|| styles.install_looks());
+    styles.base(None)
+}
+
+/// The viewer's renderer: the grid as the window asks. The render features
+/// the run's packages registered (ADR 0141, #1736) are the editors' host's
+/// to add (`Gpu::scene_renderer`, #1785), as for every editor: the viewer
+/// names none of them.
+pub(crate) fn renderer_config(grid: bool) -> RendererConfig {
+    RendererConfig {
+        show_grid: grid,
+        ..Default::default()
+    }
 }
 
 /// The scene as the renderer binds it (#739), which registers the
@@ -580,7 +676,10 @@ fn stage_scene(
 /// see, before its `[post_process]` is read, so its tables for them aren't
 /// dropped as unknown (#275).
 fn scene_binding(scene_path: &str) -> SceneBinding {
-    let binding = SceneBinding::for_scene(Path::new(scene_path));
+    let binding = SceneBinding::over(
+        flint_core::project::AssetScope::for_scene(Path::new(scene_path)),
+        &base_styles(),
+    );
     for message in binding.style_messages() {
         tracing::warn!(target: "viewer", "{message}");
     }
@@ -633,6 +732,39 @@ fn append_change_list(scene_path: &str, lines: impl FnOnce(&str, u64) -> String)
     if let Err(e) = crate::edits::append_log(&path, &lines) {
         tracing::warn!("Couldn't append to {}: {e}", path.display());
     }
+}
+
+/// The edit a drop in the scene tree asks for (#1360): the dragged entity's
+/// parent field, from the name it has now to the one it's dropped on (`""`
+/// for none). `None` when either entity is gone, or the world would refuse
+/// it (a cycle; [`FieldEdits::set`] refuses it too).
+pub(crate) fn reparent_edit(
+    world: &FlintWorld,
+    drop: crate::panels::Reparent,
+) -> Option<EditAction> {
+    use crate::edits::{field_value, ENTITY, PARENT};
+    let old_value = field_value(world, drop.child, ENTITY, PARENT)?;
+    let new_value = match drop.parent {
+        Some(p) => {
+            // Refused here when the new parent is the child or below it
+            let mut at = Some(p);
+            while let Some(a) = at {
+                if a == drop.child {
+                    return None;
+                }
+                at = world.get_parent(a);
+            }
+            toml::Value::String(world.get_name(p)?.to_string())
+        }
+        None => toml::Value::String(String::new()),
+    };
+    (old_value != new_value).then(|| EditAction {
+        entity_id: drop.child,
+        component: ENTITY.to_string(),
+        field: PARENT.to_string(),
+        old_value,
+        new_value,
+    })
 }
 
 /// `config` with the `--style` words (#328) and `--motion-hold` (#871)
@@ -719,6 +851,8 @@ impl ViewerApp {
             violation_messages: Vec::new(),
             diagnostics: DiagnosticsPanel::new(),
             editor: None,
+            swept_revision: 0,
+            last_sweep: None,
             undo_stack: UndoStack::new(),
             dirty: false,
             last_save_time: None,
@@ -735,14 +869,16 @@ impl ViewerApp {
             default_post_config: None,
             dof_follow: false,
             dof_focus_entity: None,
-            render_panel: flint_debug_ui::RenderDebugPanel::new(false),
+            render_panel: flint_widgets::RenderDebugPanel::new(false),
             render_panel_open: false,
             style_specs: Vec::new(),
             style_time: None,
             motion_hold: None,
             motion_clock: Instant::now(),
             window_opts: ViewerWindow::default(),
-            particles: flint_particles::ParticleSystem::new(),
+            particles: run_points()
+                .get::<flint_package::particles::Particles>()
+                .map(|p| (p.new)()),
             show_particles: true,
             particles_paused: false,
             particle_speed: 1.0,
@@ -853,15 +989,17 @@ impl ViewerApp {
 
         self.camera.update_orbit();
 
-        let mut scene_renderer = render_context.scene_renderer(RendererConfig {
-            show_grid: self.window_opts.grid,
-            ..Default::default()
-        });
+        let mut scene_renderer =
+            render_context.scene_renderer(renderer_config(self.window_opts.grid));
 
         // Load models and update meshes from world
         {
             let mut state = self.state.lock().unwrap();
             let config = ModelLoadConfig::from_scene_path(&state.scene_path);
+            let held = self
+                .editor
+                .as_ref()
+                .map(|e| (e.entity.as_str(), e.spline_file()));
             stage_scene(
                 &mut scene_renderer,
                 &render_context.device,
@@ -869,24 +1007,26 @@ impl ViewerApp {
                 &mut state,
                 self.bound_scene(&config),
                 &config,
+                &scene_binders(),
+                held.as_ref()
+                    .map(|(entity, file)| flint_render::HeldSpline { entity, file }),
             );
+            if let Some(editor) = &self.editor {
+                self.swept_revision = editor.revision;
+            }
 
             // Particles (ADR 0068): effects next to the scene, then textures.
             let project = &config.project;
-            flint_particles::load_particle_effects_from_world(
-                project,
-                &state.scene_path,
-                &mut self.particles,
-            );
-            self.particles.sync.sync_from_world(&state.world);
-            flint_render::load_scene_particle_textures(
-                &mut scene_renderer,
-                &render_context.device,
-                &render_context.queue,
-                &self.particles.sync,
-                project,
-                scene_dir_of(&state.scene_path),
-            );
+            if let Some(particles) = self.particles.as_mut() {
+                load_particles(particles.as_mut(), project, &state.scene_path, &state.world);
+                particles.load_textures(
+                    &mut scene_renderer,
+                    &render_context.device,
+                    &render_context.queue,
+                    project,
+                    scene_dir_of(&state.scene_path),
+                );
+            }
         }
 
         // Apply the scene's authored [post_process] block (DoF, vignette,
@@ -1014,8 +1154,61 @@ impl ViewerApp {
         // Particles: step, pack, upload (ADR 0068)
         self.tick_particles();
 
+        // The track follows the handles (#1441)
+        self.sweep_edited_track();
+
         // The frame's inputs and the world (#739)
         self.prepare_frame();
+    }
+
+    /// The track editor's spline, swept again when its points moved since
+    /// the last sweep: a drag, an insert, a delete, an undo. Only the
+    /// meshes following the edited spline are swept, from the points in
+    /// hand, so the road moves with a handle before anything is saved.
+    ///
+    /// A sweep of the Sweep Garden's six meshes took 30 to 160 ms in a
+    /// debug build (#1441), so while a handle is held the road follows at
+    /// most once every twice what the last sweep took (every frame when
+    /// sweeps are quick), the overlay's centreline every frame; the drag's
+    /// end, or any other edit, sweeps at once.
+    fn sweep_edited_track(&mut self) {
+        let (Some(editor), Some(context), Some(renderer)) =
+            (&self.editor, &self.render_context, &mut self.scene_renderer)
+        else {
+            return;
+        };
+        if editor.revision == self.swept_revision {
+            return;
+        }
+        if let (true, Some((done, took))) = (editor.dragging, self.last_sweep) {
+            if done.elapsed() < took * 2 {
+                return;
+            }
+        }
+        self.swept_revision = editor.revision;
+        let file = editor.spline_file();
+        let mut state = self.state.lock().unwrap();
+        let state = &mut *state;
+        let started = Instant::now();
+        let swept = flint_render::sweep_held_spline(
+            &state.scene_path,
+            &mut state.world,
+            renderer,
+            &context.device,
+            &context.queue,
+            flint_render::HeldSpline {
+                entity: &editor.entity,
+                file: &file,
+            },
+        );
+        let took = started.elapsed();
+        self.last_sweep = Some((Instant::now(), took));
+        tracing::debug!(
+            target: "viewer",
+            "track swept again: {} meshes in {:.2} ms",
+            swept.meshes,
+            took.as_secs_f64() * 1000.0
+        );
     }
 
     /// The panels over the frame (the gizmo is always drawn), then what
@@ -1041,7 +1234,9 @@ impl ViewerApp {
             self.particle_speed = speed;
         }
         if menu_actions.particles_restart {
-            self.particles.sync.restart_all();
+            if let Some(particles) = self.particles.as_mut() {
+                particles.restart_all();
+            }
         }
 
         // Process gizmo interaction
@@ -1077,10 +1272,13 @@ impl ViewerApp {
     /// models' project and folder.
     fn bound_scene(&self, config: &ModelLoadConfig) -> SceneBinding {
         self.scene_binding.clone().unwrap_or_else(|| {
-            SceneBinding::new(flint_core::project::AssetScope::new(
-                config.project.clone(),
-                config.scene_dir.clone(),
-            ))
+            SceneBinding::over(
+                flint_core::project::AssetScope::new(
+                    config.project.clone(),
+                    config.scene_dir.clone(),
+                ),
+                &base_styles(),
+            )
         })
     }
 
@@ -1088,8 +1286,8 @@ impl ViewerApp {
     /// player does once a frame: the clock motion on twos ticks by (#871),
     /// the viewer's own wall clock, which the grass's wind and the shallow
     /// wooze also run on; the post time held where it stands (0, or
-    /// `--style-time`); the boil, shallow wooze and woozy grass from the
-    /// field's clock; the particles; the window's scale. The world is read
+    /// `--style-time`); the boil, shallow wooze and the beat woozy grass
+    /// sways on from the field's clock; the particles; the window's scale. The world is read
     /// every frame, so an edit, a drag or a held entity's tick shows on the
     /// next frame without asking.
     fn prepare_frame(&mut self) {
@@ -1100,13 +1298,11 @@ impl ViewerApp {
         renderer.set_selected_entity(self.scene_tree.selected_entity());
         let state = self.state.lock().unwrap();
         let woozy = state.wooze.is_some();
-        let inputs = FrameInputs {
+        let mut inputs = FrameInputs {
             time: self.motion_clock.elapsed().as_secs_f64(),
             // History styles decay by the frame's time (#342)
             dt: self.frame_dt,
             look_time: Some(self.style_time.map_or(0.0, f64::from)),
-            grass_time: self.field_clocks.grass_time(),
-            grass_wooze: self.field_clocks.grass_comb(),
             shallow_wooze: if woozy {
                 self.field_clocks.shallow_draws()
             } else {
@@ -1118,9 +1314,17 @@ impl ViewerApp {
                 .window
                 .as_ref()
                 .map_or(1.0, |w| w.scale_factor() as f32),
-            particles: self.show_particles.then_some(&self.particles.sync),
             ..Default::default()
         };
+        // The field's beat at the viewer, for what sways on it (woozy grass,
+        // the grass package's, #1742)
+        if woozy {
+            self.field_clocks.lend(&mut inputs.features);
+        }
+        // The particles, lent to the package's render feature (#1738)
+        if let (Some(particles), true) = (&self.particles, self.show_particles) {
+            particles.lend(&mut inputs.features);
+        }
         renderer.prepare(&context.device, &context.queue, &state.world, &inputs);
     }
 
@@ -1134,17 +1338,20 @@ impl ViewerApp {
         if self.scene_renderer.is_none() || !self.show_particles {
             return;
         }
+        let Some(particles) = self.particles.as_mut() else {
+            return;
+        };
         {
             let state = self.state.lock().unwrap();
             if self.particles_paused {
                 // Still pick up component edits so a paused frame reflects them.
-                self.particles.sync.sync_from_world(&state.world);
+                particles.sync_from_world(&state.world);
             } else {
-                self.particles.step(&state.world, dt * self.particle_speed);
+                particles.step(&state.world, dt * self.particle_speed);
             }
         }
-        self.particle_alive = self.particles.sync.total_alive();
-        self.particles.pack(Some(self.camera.position_array()));
+        self.particle_alive = particles.total_alive();
+        particles.pack(Some(self.camera.position_array()));
     }
 
     /// View depth of the DoF focus entity along the camera forward axis, as
@@ -1223,7 +1430,6 @@ impl ViewerApp {
             state.wooze.as_ref(),
             &state.world,
             eye,
-            renderer.grass_config().and_then(|c| c.wooze_comb()),
             renderer.post_process_config().boil_on,
             dt,
         );
@@ -1320,7 +1526,7 @@ impl ViewerApp {
     /// user made last frame (write-through), else mirror live renderer state
     /// into the widgets so the panel always displays the truth.
     fn sync_render_panel(&mut self) {
-        use flint_debug_ui::DebugPanel as _;
+        use flint_package::panels::DebugPanel as _;
         // Commit to scene (#364) writes the file, and the watcher reloads
         // it, which would drop entity edits not yet saved
         self.render_panel.set_commit_blocked(self.dirty.then(|| {
@@ -1415,6 +1621,8 @@ impl ViewerApp {
             );
         }
         rp.set_style_ids(renderer.style_ids());
+        // The render features' rows (ADR 0141, #1736)
+        rp.sync_features(renderer);
     }
 
     /// The frame's dt, and while the host's turntable turns, the orbit
@@ -1468,23 +1676,16 @@ impl ViewerApp {
         let particles_paused = self.particles_paused;
         let particle_speed = self.particle_speed;
         let particle_alive = self.particle_alive;
-        let particle_instances = self.particles.sync.instance_count();
-        let particle_emitters = self.particles.sync.emitter_count();
+        let particles = self.particles.as_deref();
+        let particle_instances = particles.map_or(0, |p| p.instance_count());
+        let particle_emitters = particles.map_or(0, |p| p.emitter_count());
         let particle_effects: Vec<(String, String)> = {
             let st = self.state.lock().unwrap();
-            self.particles
-                .sync
-                .instances()
-                .filter_map(|(key, inst)| match (&inst.source, key) {
-                    (
-                        flint_particles::EffectSource::Asset(fx),
-                        flint_particles::InstanceKey::Entity(id),
-                    ) => Some((
-                        st.world.get_name(id).unwrap_or("?").to_string(),
-                        fx.name.clone(),
-                    )),
-                    _ => None,
-                })
+            particles
+                .map(|p| p.entity_effects())
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(id, fx)| (st.world.get_name(id).unwrap_or("?").to_string(), fx))
                 .collect()
         };
 
@@ -1545,9 +1746,9 @@ impl ViewerApp {
 
         {
             let ctx = &ui.ctx().clone();
-            let errors = flint_debug_ui::paint_style_errors(ctx, &style_errors, &styles, 0.0);
+            let errors = flint_widgets::paint_style_errors(ctx, &style_errors, &styles, 0.0);
             // What a style's cap left out since the scene loaded (#1246)
-            flint_debug_ui::paint_style_drops(
+            flint_widgets::paint_style_drops(
                 ctx,
                 &flint_render::stylize::variant_table::dropped(),
                 errors,
@@ -1558,7 +1759,14 @@ impl ViewerApp {
                     .default_size(220.0)
                     .resizable(true)
                     .show(ui, |ui| {
-                        scene_tree.ui(ui);
+                        // A row dropped on another is an edit of its parent
+                        // (#1360), saved and undone as any field is
+                        if let Some(drop) = scene_tree.ui(ui) {
+                            let st = state.lock().unwrap();
+                            if let Some(edit) = reparent_edit(&st.world, drop) {
+                                inspector_edits.push(edit);
+                            }
+                        }
                     });
 
                 // Right side panel: spline editor (in editor mode) or entity inspector
@@ -1906,27 +2114,39 @@ impl ViewerApp {
             return;
         }
 
-        let edits: Vec<EditAction> = self.pending_edits.drain(..).collect();
+        let pending: Vec<EditAction> = self.pending_edits.drain(..).collect();
 
+        // Only what the world took is a step: a parent it refused is none
+        let mut edits = Vec::with_capacity(pending.len());
+        let desc;
         {
             let mut st = self.state.lock().unwrap();
-            for edit in &edits {
-                self.edits.set(
+            for edit in pending {
+                if self.edits.set(
                     &mut st.world,
                     edit.entity_id,
                     &edit.component,
                     &edit.field,
                     edit.new_value.clone(),
-                );
+                ) {
+                    edits.push(edit);
+                }
             }
+            if edits.is_empty() {
+                return;
+            }
+            desc = match edits.as_slice() {
+                [one] if crate::edits::is_parent(&one.component, &one.field) => format!(
+                    "Reparent {}",
+                    st.world.get_name(one.entity_id).unwrap_or("entity")
+                ),
+                [one] => format!("Edit {}.{}", one.component, one.field),
+                _ => format!("Edit {} fields", edits.len()),
+            };
         }
+        self.refresh_tree_after(&edits);
 
         // Push undo
-        let desc = if edits.len() == 1 {
-            format!("Edit {}.{}", edits[0].component, edits[0].field)
-        } else {
-            format!("Edit {} fields", edits.len())
-        };
         self.undo_stack.push(UndoCommand {
             actions: edits,
             description: desc,
@@ -1993,13 +2213,26 @@ impl ViewerApp {
         self.transform_gizmo.clear_drag_start();
     }
 
+    /// The scene tree is rebuilt when `actions` moved an entity in the
+    /// hierarchy (#1360); a field edit leaves its rows as they are.
+    fn refresh_tree_after(&mut self, actions: &[EditAction]) {
+        if actions
+            .iter()
+            .any(|a| crate::edits::is_parent(&a.component, &a.field))
+        {
+            let st = self.state.lock().unwrap();
+            self.scene_tree.update(&st.world);
+        }
+    }
+
     /// Undo the last edit. It goes through the edit path like any other
     /// (#679), so undo after a save leaves the scene dirty and the next save
     /// writes the value it put back.
     fn undo(&mut self) {
         if let Some(cmd) = self.undo_stack.undo() {
+            // Newest action first: the reverse of how the step was made
             let mut st = self.state.lock().unwrap();
-            for action in &cmd.actions {
+            for action in cmd.actions.iter().rev() {
                 self.edits.set(
                     &mut st.world,
                     action.entity_id,
@@ -2009,6 +2242,7 @@ impl ViewerApp {
                 );
             }
             drop(st);
+            self.refresh_tree_after(&cmd.actions);
             self.refresh_dirty();
             tracing::info!(target: "viewer", "Undo: {}", cmd.description);
         }
@@ -2028,6 +2262,7 @@ impl ViewerApp {
                 );
             }
             drop(st);
+            self.refresh_tree_after(&cmd.actions);
             self.refresh_dirty();
             tracing::info!(target: "viewer", "Redo: {}", cmd.description);
         }
@@ -2244,7 +2479,7 @@ impl ViewerApp {
                 load_scene_after(&scene_path, &state.registry, &state.world).and_then(
                     |(world, mut scene_file)| {
                         let path = std::path::Path::new(&scene_path);
-                        flint_procgen::settle_scene(&mut scene_file, path)?;
+                        settle(&mut scene_file, path)?;
                         Ok((world, scene_file))
                     },
                 )
@@ -2308,6 +2543,12 @@ impl ViewerApp {
                                 renderer.styles(),
                             ),
                         };
+                        // The edited spline from the points in hand: a
+                        // reload keeps the unsaved track on screen
+                        let held = self
+                            .editor
+                            .as_ref()
+                            .map(|e| (e.entity.as_str(), e.spline_file()));
                         stage_scene(
                             renderer,
                             &context.device,
@@ -2315,26 +2556,33 @@ impl ViewerApp {
                             &mut state,
                             binding,
                             &config,
+                            &scene_binders(),
+                            held.as_ref()
+                                .map(|(entity, file)| flint_render::HeldSpline { entity, file }),
                         );
+                        if let Some(editor) = &self.editor {
+                            self.swept_revision = editor.revision;
+                        }
 
                         // Particles: effects may have changed on disk too
                         // (the watcher covers the scene dir recursively).
-                        self.particles.clear();
                         let project = &config.project;
-                        flint_particles::load_particle_effects_from_world(
-                            project,
-                            &state.scene_path,
-                            &mut self.particles,
-                        );
-                        self.particles.sync.sync_from_world(&state.world);
-                        flint_render::load_scene_particle_textures(
-                            renderer,
-                            &context.device,
-                            &context.queue,
-                            &self.particles.sync,
-                            project,
-                            scene_dir_of(&state.scene_path),
-                        );
+                        if let Some(particles) = self.particles.as_mut() {
+                            particles.clear();
+                            load_particles(
+                                particles.as_mut(),
+                                project,
+                                &state.scene_path,
+                                &state.world,
+                            );
+                            particles.load_textures(
+                                renderer,
+                                &context.device,
+                                &context.queue,
+                                project,
+                                scene_dir_of(&state.scene_path),
+                            );
+                        }
 
                         // Re-derive the authored post-process so [post_process]
                         // edits hot-reload like the rest of the scene. Not
@@ -2944,30 +3192,29 @@ fn render_stats_overlay(
                     if stats.skinned_draws > 0 {
                         ui.label(format!("Skinned: {}", stats.skinned_draws));
                     }
-                    ui.label(format!(
-                        "Terrain: {}/{} chunks",
-                        stats.terrain_draws, stats.terrain_total_chunks
-                    ));
                     if stats.transparent_draws > 0 {
                         ui.label(format!("Transparent: {}", stats.transparent_draws));
                     }
                     if stats.billboard_draws > 0 {
                         ui.label(format!("Billboards: {}", stats.billboard_draws));
                     }
-                    if stats.particle_draws > 0 {
+                    // Each render feature kind's draws (#1738: particles';
+                    // #1740: the terrain's chunks), and what a feature's place
+                    // lists (#1665: sprite batches)
+                    for kind in &stats.kinds {
                         ui.label(format!(
-                            "Particles: {} ({} inst)",
-                            stats.particle_draws,
-                            format_count(stats.particle_instances)
+                            "{}: {} ({} tris)",
+                            kind.name,
+                            kind.draws,
+                            format_count(kind.triangles)
                         ));
                     }
-                    if stats.sprite_batches > 0 {
-                        ui.label(format!("Sprites: {}", stats.sprite_batches));
-                    }
-                    if stats.grass_instances > 0 {
+                    // A feature's listed draw's instances (#1742: the grass package's tufts)
+                    for kind in stats.kinds.iter().filter(|k| k.instances > 0) {
                         ui.label(format!(
-                            "Grass: {} inst",
-                            format_count(stats.grass_instances)
+                            "{}: {} inst",
+                            kind.name,
+                            format_count(kind.instances)
                         ));
                     }
 

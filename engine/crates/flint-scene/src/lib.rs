@@ -19,12 +19,12 @@ pub use diagnose::{
 pub use edit::{SceneEdit, SceneScalar};
 pub use flint_core::diagnostic::{self, Diagnostic, Severity};
 pub use format::{
-    fold_legacy_style_keys, CameraDef, EntityDef, EnvironmentDef, PostProcessDef, PrefabFile,
-    PrefabInstance, SceneFile, SceneMetadata, LEGACY_STYLE_KEYS,
+    add_legacy_style_keys, fold_legacy_style_keys, legacy_style_keys, CameraDef, EntityDef,
+    EnvironmentDef, PostProcessDef, PrefabFile, PrefabInstance, SceneFile, SceneMetadata,
 };
 pub use loader::{
     load_failed, load_scene, load_scene_after, load_scene_diagnosed, load_scene_string,
-    load_scene_text, load_scene_text_diagnosed, reload_scene, reload_scene_string,
+    load_scene_text, load_scene_text_diagnosed, name_unlisted, reload_scene, reload_scene_string,
 };
 pub use patcher::{FieldHome, SceneDocument};
 pub use place::place_table_diagnostics;

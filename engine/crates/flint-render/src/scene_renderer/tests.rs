@@ -110,25 +110,39 @@ fn a_render_scale_step_keeps_the_style_targets() {
         super::RendererConfig {
             show_grid: false,
             sample_count: 1,
+            ..Default::default()
         },
     );
+    // A style's own texture, the style frame's (#1912)
     let probe = |r: &super::SceneRenderer| {
-        r.postprocess_resources.as_ref().unwrap().styles.get(
+        r.style_frame
+            .targets
+            .get(&ctx.device, "probe", wgpu::TextureFormat::Rgba16Uint, 8, 8)
+    };
+    // And the chain's own hand-off the display stage reads, at the
+    // surface's size
+    let display_in = |r: &super::SceneRenderer| {
+        let (w, h) = r.surface_size;
+        r.postprocess_resources.as_ref().unwrap().stage.get(
             &ctx.device,
-            "probe",
-            wgpu::TextureFormat::Rgba16Uint,
-            8,
-            8,
+            crate::post_targets::StageTarget::DisplayIn,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            w,
+            h,
         )
     };
     let before = probe(&renderer);
+    let input = display_in(&renderer);
     renderer.set_render_scale(&ctx.device, 0.5);
     assert_eq!(renderer.scene_size(), (32, 32));
     assert!(std::sync::Arc::ptr_eq(&before, &probe(&renderer)));
+    assert!(std::sync::Arc::ptr_eq(&input, &display_in(&renderer)));
     renderer.set_render_scale(&ctx.device, 1.0);
     assert!(std::sync::Arc::ptr_eq(&before, &probe(&renderer)));
+    assert!(std::sync::Arc::ptr_eq(&input, &display_in(&renderer)));
     renderer.resize_postprocess(&ctx.device, 128, 64);
     assert!(!std::sync::Arc::ptr_eq(&before, &probe(&renderer)));
+    assert!(!std::sync::Arc::ptr_eq(&input, &display_in(&renderer)));
 }
 
 /// Every pipeline the main and shadow passes can draw through has a name
@@ -142,30 +156,27 @@ fn every_main_and_shadow_pipeline_has_a_name_of_its_own() {
     use crate::pipeline::BlendMode;
     let bools = [false, true];
     let modes = [BlendMode::Alpha, BlendMode::Additive, BlendMode::Multiply];
-    let mut main = vec![
-        MainPipe::Terrain,
-        MainPipe::Line,
-        MainPipe::SkinnedSoftEdge,
-        MainPipe::Billboard,
-    ];
+    let mut main = vec![MainPipe::Line, MainPipe::Billboard];
     for woozy in bools {
         for double_sided in bools {
             main.push(MainPipe::Mesh {
                 woozy,
                 double_sided,
             });
-            main.push(MainPipe::Skinned {
-                woozy,
-                double_sided,
-            });
+            // #1824's instanced pair, and its casters', once each
+            if !woozy {
+                for faded in bools {
+                    main.push(MainPipe::MeshInstanced {
+                        double_sided,
+                        faded,
+                    });
+                }
+            }
         }
         for mode in modes {
             main.push(MainPipe::MeshBlended { woozy, mode });
-            main.push(MainPipe::SkinnedBlended { woozy, mode });
         }
-        main.push(MainPipe::Echo { lighten: woozy });
     }
-    main.extend(flint_particles::ParticleBlendMode::ALL.map(MainPipe::Particles));
     let mut casters = Vec::new();
     for woozy in bools {
         for double_sided in bools {
@@ -177,6 +188,9 @@ fn every_main_and_shadow_pipeline_has_a_name_of_its_own() {
                 woozy,
                 double_sided,
             });
+            if !woozy {
+                casters.push(CasterPipe::MeshInstanced { double_sided });
+            }
         }
     }
     let names: Vec<&str> = main
@@ -189,5 +203,9 @@ fn every_main_and_shadow_pipeline_has_a_name_of_its_own() {
         assert!(!name.is_empty());
         assert!(seen.insert(*name), "two pipelines are named {name:?}");
     }
-    assert_eq!(names.len(), 30 + 8);
+    // The particles' four are their feature's since #1738, the terrain's
+    // three since #1740, the skinned meshes' and echoes' thirteen the rig's
+    // since #1744; #1824 added the instanced pair to each pass, #1892 the
+    // scene pass's faded pair
+    assert_eq!(names.len(), 16 + 10);
 }

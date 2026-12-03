@@ -20,7 +20,7 @@ bash scripts/ci.sh             # What a PR must pass, in seconds; `issue.sh land
 bash scripts/ci.sh --full      #   ...plus what CI's clippy and wasm jobs run (two builds)
 ```
 
-**Build output:** keep `target/` per worktree; never point several at one `CARGO_TARGET_DIR` (#762). Disk runs out: a release or `--profile profiling` build adds GBs, so delete your worktree's `target/release` when done. What `ci.sh` checks, disk guards, the dev profile: `scripts/CLAUDE.md`.
+**Build output:** keep `target/` per worktree; never point several at one `CARGO_TARGET_DIR` (#762). A release or `--profile profiling` build adds GBs: delete your `target/release` when done. What `ci.sh` checks, disk guards, the dev profile: `scripts/CLAUDE.md`.
 
 ## Development Workflow
 
@@ -30,52 +30,64 @@ Flint uses an **edit -> validate -> play** loop (examples and flags: `crates/fli
    ```bash
    flint render levels/demo.scene.toml --output test.png --distance 20 --pitch 30 --yaw 45 --no-grid
    ```
-2. **`flint edit <file>`** -- Interactive editor for a scene (hot-reload), a `.glb` or a `.procgen.toml`.
+2. **`flint edit <file>`** -- Editor for a scene (hot-reload), a `.glb` or a spec.
 3. **`flint gen <spec>`** -- A procgen spec to a GLB or PNG.
-4. **`flint play <scene>`** -- Full game runtime with physics, scripting, audio, and input (`cargo run --bin flint -- play <scene>`).
+4. **`flint play <scene>`** -- The game: physics, scripts, audio, input.
 5. **`flint capture <shots.toml>`** -- A shot list as deterministic frame sequences.
 
 **For AI agents:** before playing, rendering or bundling, `flint check <dir|scene> [--json]` is the pre-flight (#687): every problem of a project in one run. Every command that opens no window takes the global `--json` (#710): one JSON document on stdout; read answers from it. After a gameplay change, `flint playtest <scene> --input-script <file>` (#714) plays it headless and fails on what didn't happen. After visual changes, always run `flint render` to verify before moving on.
 
 ## Architecture
 
-33-crate Cargo workspace (plus `tools/arch-analyzer`, which feeds the book's crate table). Every member but `flint-android` is a default member, so plain `cargo test` runs every desktop crate's tests (#758):
+55-crate Cargo workspace (plus `tools/arch-analyzer`); a package's crates are in `packages/<name>/crates/` (#1554):
 
 ```
-flint-cli           CLI binary (clap). Commands: init, entity, scene, query, schema, script, edit, play, playtest, capture, check, frame, profile, env, validate,
+flint-cli           CLI binary. Commands: init, entity, scene, query, schema, script, edit, play, playtest, capture, check, frame, profile, env, validate,
   │                 examples, asset, render, style, gen, prefab, bundle, export, music, goldens, dxc, package, build
-  ├── flint-asset-gen AI asset generation: providers (Flux, Meshy, ElevenLabs, Mock)
-  ├── flint-procgen   Procedural generation: Generator trait, registry, specs, GLB export
+  ├── flint-asset-gen AI assets: Flux, Meshy, ElevenLabs
+  ├── flint-procgen   Procgen: generators, specs, GLB
+  ├── flint-procgen-cli `flint gen` and the spec editors
   ├── flint-procgen-ai AI-assisted procgen specs
-  └── flint-ai-core   What every paid AI call goes through: retries, prices, cost ledger
+  └── flint-ai-core   Paid AI calls: retries, prices, ledger
 flint-android       Android entry point (NativeActivity)
-flint-player        Standalone player (game loop, physics, audio, animation, scripting, egui HUD)
-  ├── flint-rhythm   Rhythm layer: charts, judgment, coherence, replay, haptics
-  ├── flint-music    Music: suite manifests, buses, tempo maps, conductor, offline render
-  ├── flint-input-capture 1 kHz gamepad capture stamped against the audio clock
-  ├── flint-debug-ui F3/F4 debug panels and shared widgets
-  ├── flint-script   Rhai scripting with hot-reload
-  ├── flint-living   Living props' runtime: pose rings, clocks, knobs
-  ├── flint-particles Particle sim: effects, curves, forces, bursts, sub-emitters
-  ├── flint-animation Property tween + skeletal animation
+flint-player        Player: game loop, subsystems, egui HUD
+  ├── flint-rhythm-game Rhythm's subsystem; flint-rhythm: charts, judging
+  ├── flint-music    Suites, buses, tempo maps, conductor
+  ├── flint-input-capture 1 kHz pad capture
+  ├── flint-debug-ui F3/F4 debug panels
+  ├── flint-vehicle  Vehicles: raycast wheels, arcade assists
+  ├── flint-first-person Walker, eye
+  ├── flint-package  Package API: Subsystem, its contexts
+  ├── flint-script   Rhai scripting, hot-reload
+  ├── flint-living   Living props' runtime
+  ├── flint-particles Emitters, effects
+  ├── flint-animation Clips, sequences, tween
+  ├── flint-flipbook Sprite-sheet clips
+  ├── flint-rig, flint-rig-2d Skeletons, IK, skins, 2D rigs
   ├── flint-audio    Kira spatial audio
-  ├── flint-audio-worklet Kira mixer for the browser's AudioWorklet
-  ├── flint-terrain  Heightmap terrain with splat-map blending
-  ├── flint-physics  Rapier 3D (character controller, bodies, joints)
-  ├── flint-runtime  GameClock, InputState, EventBus, GameStateMachine, PersistentStore, pads
-  ├── flint-viewer   egui inspector: gizmos, undo/redo, TOML write-back
+  ├── flint-audio-worklet Kira in a worklet
+  ├── flint-terrain  Heightmap ground, its editor
+  ├── flint-grass    Compute grass
+  ├── flint-ocean    Sea, lakes
+  ├── flint-panels   Comic panels
+  ├── flint-sprite   Sprites, 2D text
+  ├── flint-invert, flint-palette-style, flint-contour, flint-kuwahara, flint-display-bloom, flint-reality, flint-watercolor, flint-pencil, flint-ascii Styles
+  ├── flint-physics  Rapier, joints
+  ├── flint-runtime  Clock, input, events, states, saves, pads
+  ├── flint-viewer   Inspector, gizmos, undo
+  ├── flint-widgets  egui widgets, F4's render panel
   ├── flint-import   glTF model importer
-  ├── flint-asset    Content-addressed asset catalog
-  ├── flint-constraint Constraint evaluation + auto-fix
-  ├── flint-query    PEG query language (pest parser)
-  ├── flint-scene    TOML scene serialization/deserialization
-  ├── flint-render   wgpu PBR renderer, post-processing, styles
-  ├── flint-pixels   Texel loops on load, optimized in debug builds
-  ├── flint-ecs      The world: stable EntityIds, dynamic components, hierarchy
+  ├── flint-asset    Content-addressed assets
+  ├── flint-constraint Constraints + auto-fix
+  ├── flint-query    PEG query language
+  ├── flint-scene    TOML scene (de)serialization
+  ├── flint-render   wgpu PBR, post, styles
+  ├── flint-pixels   Texel loops, fast in debug
+  ├── flint-ecs      World: stable ids, components, hierarchy
   ├── flint-schema   Component/archetype schema system
-  ├── flint-wooze    The wooze field and the boil clock
-  ├── flint-geometry Ocean spectrum, splines, profile sweeps, mesh rays
-  └── flint-core     EntityId, Transform, Vec3, Color, FlintError, vfs
+  ├── flint-wooze    Wooze field, boil clock
+  ├── flint-geometry Waves, splines, sweeps, mesh rays
+  └── flint-core     EntityId, Transform, Vec3, FlintError, vfs
 ```
 
 ## Where the detail lives
@@ -90,12 +102,14 @@ Feature notes go in the nearest scoped CLAUDE.md, not in this file. When a ticke
 | `crates/flint-cli/CLAUDE.md` | the loop's examples, `render` flags, `edit`, `gen`, goldens, fixtures, export |
 | `crates/flint-render/CLAUDE.md` | frame and GPU rules, wgpu, post-processing, quality, caches, lights |
 | `crates/flint-render/src/stylize/CLAUDE.md` | styles, style mask, per-entity and user styles |
-| `crates/flint-procgen/CLAUDE.md` | living props, wooze field, Woozy Grove |
+| `packages/procgen/crates/flint-procgen/CLAUDE.md` | living props, wooze field, Woozy Grove |
 | `crates/flint-player/CLAUDE.md` | extensions, UI, input, touch, capture, perf, web |
 | `crates/flint-script/CLAUDE.md` | Rhai detail, callbacks, script UI |
 | `crates/flint-core/CLAUDE.md` | vfs, hot reload, shear, project manifest, env switches |
-| `crates/flint-audio/CLAUDE.md` | audio clock, decoding, device features |
-| `crates/flint-{physics,animation,particles,terrain}/CLAUDE.md` | joints, IK, particles, terrain |
+| `packages/audio/crates/flint-audio/CLAUDE.md` | audio clock, decoding, devices |
+| `packages/physics/crates/flint-physics/CLAUDE.md` | Rapier, joints |
+| `packages/{animation/crates/flint-animation,rig/crates/flint-rig}/CLAUDE.md` | animator, kinds; skeletons, IK |
+| `packages/{particles/crates/flint-particles,terrain/crates/flint-terrain,grass/crates/flint-grass}/CLAUDE.md` | particles; terrain; grass |
 | `flint-examples/film/CLAUDE.md` | the film: shots, score, editor (flint-examples, #1195) |
 | `showcase_game/CLAUDE.md` | the example game |
 | `docs/CLAUDE.md` | the book, its checks, design notes, ADRs |
@@ -110,8 +124,8 @@ A bullet below that names a feature in a line or two has its full text in one of
 - **Schemas in `schemas/`** -- directories layer (game over engine): `--schemas` flags (the whole list), else `[project] schemas` in `flint.toml`, else `schemas/` nearby (ADR 0114)
 - **Scripting via Rhai** -- `script` component with `.rhai` files in `scripts/`; `ScriptCommand` for deferred effects; `flint script api` lists every function
 - **All game UI is script-driven** -- no hardcoded HUD: scripts draw it, and a menu is a UI document (`.ui.toml` + `.style.toml`, `load_ui`)
-- **Game project pattern** -- the engine as a git subtree at `engine/`; `schemas = ["engine/schemas", "schemas"]` under `[project]` in the game's `flint.toml`; a game binary embeds `PlayerApp` with `PlayerExtension`s
-- **Every runtime read goes through `flint_core::vfs`** (#97) -- never `std::fs` or `Path::exists` in a runtime crate (tests and the CLI keep `std::fs`); `cargo clippy` denies it, and a call that means it says why, `#[allow(clippy::disallowed_methods)] // <reason>`
+- **Game project pattern** -- the engine as a subtree at `engine/`; `schemas = ["engine/schemas", "schemas"]` under `[project]` in `flint.toml`; a game binary embeds `PlayerApp` with `PlayerExtension`s
+- **Every runtime read goes through `flint_core::vfs`** (#97) -- never `std::fs` or `Path::exists` in a runtime crate (tests and the CLI may); `cargo clippy` denies it (`scripts/CLAUDE.md`)
 - **`FLINT_*` environment switches are one table** (#715, `flint_core::env`): read one only through its getter; a new switch is a row there
 - **The engine is packages** (ADR 0136): every crate, component, archetype, scene table, script module and command is in one `packages/<name>/package.toml`'s `[provides]`, which a test holds
 - **A game lists its packages** under `[packages]` in `flint.toml`; `flint build` builds its player and CLI from it
@@ -122,22 +136,21 @@ A bullet below that names a feature in a line or two has its full text in one of
 - Read a component through `world.view(id, comp::COLLIDER)` (ADR 0115), other TOML through `flint_core::toml_util`; never `toml::Value::as_float`: it reads `8` as nothing
 - `world.get_components_mut(id)` is a `ComponentsMut` guard (bind it `mut`); `despawn` takes the whole subtree
 - Runtime crates build for wasm (`bash scripts/wasm-check.sh` before pushing): time through `web-time`, never `Instant::now`
-- `AudioManager::new()` / `Gilrs::new()` may fail in headless/CI -- wrap in `Option`
-- `flint-android` is the one crate outside `default-members` (a new crate goes in both lists); `cargo test --workspace` fails on `ndk-sys` on Windows: use plain `cargo test`
+- `flint-android` is outside `default-members` (a new crate goes in both lists); never `cargo test --workspace` (`scripts/CLAUDE.md`)
 - On Windows `flint` and `flint-player` link an 8 MB stack from `build.rs` (#990): keep a clap `Args` struct to a dozen or so flags
 - Dependency API notes live in their crates' files: wgpu 30, winit 0.30 (render), Rapier 0.22 (physics), Kira 0.11 (audio), Rhai 1.24 (script)
 - Never allocate GPU buffers or bind groups per entity per frame; a frame is one submission (#139)
 
 ## Documentation Pipeline
 
-A change a game can notice (a scene or schema key, a script function, a CLI flag, a format, a look) gets a changelog fragment, `bash scripts/changelog.sh new <issue> <slug>`, never an edit to `CHANGELOG.md` (#788). A change to what the book (`docs/book`) describes updates the book in the same PR, checked against the code.
+A change a game can notice (a scene or schema key, a script function, a CLI flag, a format, a look) gets a changelog fragment, `bash scripts/changelog.sh new <issue> <slug>`, never an edit to `CHANGELOG.md` (#788). A change the book describes gets a flint-book PR too, checked against the code.
 
 ## Project Structure
 
 - `schemas/` -- engine schemas, `schemas/examples/` the examples' room-builder layer; `styles/` style guides, looks; `packages/` manifests
 - `flint-examples/` -- the examples, their own repository (#984): clone it here (gitignored). `tests/fixtures/scenes/` -- frozen scenes the goldens load
-- `showcase_game/` -- the example game; `docs/book/` the book, `docs/design/` notes, `docs/adr/` decisions
-- **Every byte here is in every game** (ADR 0122): `scripts/size-check.py` caps the tree. The root holds only manifests and docs
+- `showcase_game/` -- the example game; `docs/design/` notes, `docs/adr/` ADRs; `docs/book/` the book's clone (flint-book, #1753)
+- **Every byte here is in every game** (ADR 0122): `scripts/size-check.py` caps the tree and its root (`scripts/CLAUDE.md`)
 
 <!-- claims:begin (from chrischaps/Dashboard skills/setup-claims; re-run its install.sh to update) -->
 
