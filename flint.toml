@@ -25,3 +25,8 @@ input = "config/input.toml"
 # procgen is left out (`flint package used` finds none), and with it
 # flint-procgen and flint-wooze. The F3/F4 panels (debug-hud) stay.
 procgen = false
+
+# The other cars' voices (scripts/drive.rhai hangs a loop on each, #7): their
+# own bus under sfx, so scripts/audio.rhai sets their level in one place.
+[audio.buses.traffic]
+parent = "sfx"

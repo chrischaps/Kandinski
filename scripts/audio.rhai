@@ -7,6 +7,11 @@
 // and the pulse's music clock where they are.
 // One-shots answer the events scripts/drive.rhai publishes in game_state.
 //
+// The other cars are heard too, but not from here: drive.rhai hangs a loop on
+// each car on the road (play_sound_on, Doppler on) because it is what knows
+// when a car is on the road and how fast it goes. They play on the `traffic`
+// bus (flint.toml), and this script sets that bus's level.
+//
 // Engine: two loops recorded at exact fundamentals (tools/gen_audio.py:
 // engine_low 55 Hz, engine_high 110 Hz). Both are played at the same target
 // frequency f(rpm, gear), so the crossfade never sounds like two engines.
@@ -26,6 +31,8 @@ let v_title = 0.0;
 let rpm_s = 0.2;
 let last_tick = 100;
 let boost_s = 0.0;
+let traffic_vol = -1.0;
+let TRAFFIC_LEVEL = 0.85;      // the traffic bus against the player's own engine
 
 fn on_init() {
     game = get_entity("game");
@@ -87,6 +94,10 @@ fn on_update() {
     set_field(id_drive, "audio_source", "volume", v_drive * vm);
     set_field(id_title, "audio_source", "volume", v_title * vm);
 
+    // ── the other cars ──────────────────────────────────────────
+    let tv = TRAFFIC_LEVEL * vs;
+    if abs(tv - traffic_vol) > 0.001 { set_bus_volume("traffic", tv, 0.1); traffic_vol = tv; }
+
     // ── one-shots ───────────────────────────────────────────────
     if gs.event_time != seen_event_time {
         seen_event_time = gs.event_time;
@@ -100,14 +111,23 @@ fn on_update() {
         else if e == "checkpoint" { play_sound("audio/checkpoint.ogg", 0.9 * vs); play_sound("audio/stage.ogg", 0.7 * vs); }
         else if e == "finish" { play_sound("audio/finish.ogg", 1.0 * vs); }
         else if e == "over" { play_sound("audio/game_over.ogg", 0.9 * vs); }
+        else if (e == "crash" || e == "bump") && gs.event_placed {
+            // with another car: heard where it was, from its side (a placed
+            // sound straight ahead is 2.7 dB under a bus one, hence the 1.35)
+            let hit = if e == "crash" { "audio/crash.ogg" } else { "audio/bump.ogg" };
+            play_sound_at(hit, gs.event_x, gs.event_y, gs.event_z,
+                #{ volume: min((if e == "crash" { 1.0 } else { 0.9 }) * 1.35 * vs, 2.0), pitch: if e == "crash" { 1.0 } else { 0.9 + random() * 0.2 },
+                   min_distance: 14.0, max_distance: 80.0 });
+        }
         else if e == "crash" { play_sound("audio/crash.ogg", 1.0 * vs); }
         else if e == "bump" { play_sound("audio/bump.ogg", 0.9 * vs, 0.9 + random() * 0.2); }
-        else if e == "near_miss" { play_sound("audio/near_miss.ogg", 0.7 * vs); play_sound("audio/whoosh.ogg", 0.8 * vs, 0.9 + random() * 0.3); }
+        // the pass itself is heard now (the car's own voice going by): the
+        // whoosh is the close one's reward, under its chime
+        else if e == "near_miss" { play_sound("audio/near_miss.ogg", 0.7 * vs); play_sound("audio/whoosh.ogg", 0.45 * vs, 0.9 + random() * 0.3); }
         else if e == "boost" { play_sound("audio/whoosh.ogg", 0.9 * vs, 0.6); play_sound("audio/shift.ogg", 0.5 * vs, 1.5); }
         else if e == "drift" { play_sound("audio/near_miss.ogg", 0.55 * vs, 1.25); }
         else if e == "air" { play_sound("audio/bump.ogg", 0.6 * vs, 0.7); }
         else if e == "spin" { play_sound("audio/whoosh.ogg", 0.7 * vs, 0.7); }
-        else if e == "pass" { play_sound("audio/whoosh.ogg", 0.45 * vs, 0.85 + random() * 0.3); }
     }
     if gs.shifted != seen_shift {
         seen_shift = gs.shifted;

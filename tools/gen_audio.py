@@ -20,14 +20,19 @@ too. Sample N continues into sample 0 as smoothly as any two neighbours.
 
 Loop OGGs are also cut to decode to exactly the loop's length even in a
 decoder that ignores Vorbis end trimming, which Flint's does (see encode_loop).
-Loop lengths in samples: engines 141120, wind 264576, skid and offroad 88192,
-music_drive 6272000, music_title 2352000. The non-music loops are rotated to
+Loop lengths in samples: engines and rival 141120, wind 264576, skid, offroad
+and traffic 88192, music_drive 6272000, music_title 2352000. The non-music loops are rotated to
 start wherever in their cycle the cut works; they have no beginning anyway.
 
 Engine loops (mono, 141120 samples = 3.2 s exactly):
     engine_low.ogg    firing fundamental 55 Hz   (176 firings, 88 half-orders)
     engine_high.ogg   firing fundamental 110 Hz  (352 firings, 176 half-orders)
   at pitch p the fundamental is 55*p / 110*p Hz.
+
+The other cars (mono, hung on each car by scripts/drive.rhai with Doppler):
+    rival.ogg     a rival's engine, firing fundamental 110 Hz (352 firings, a six)
+    traffic.ogg   a road car at 35 m/s: tyre roar, a tread whine near 890 Hz
+                  (51 blocks a turn, 35 turns), a muffled four at 80 Hz
 
 music_drive.ogg (stereo): D minor, 108 BPM, 4/4, 64 bars.
     24500 samples per beat (0.555556 s), 98000 per bar (2.222222 s),
@@ -522,46 +527,63 @@ def encode_loop(name, x, q, free_phase):
 ENGINE_N = 141120          # 3.2 s: 176 cycles of 55 Hz, 352 of 110 Hz, exactly
 
 
+def pulse_spectrum(N, tk, amp, M):
+    """The spectrum (bins 0..M) of one unit impulse at each time tk (in
+    samples, fractional) weighted by amp, as if the loop of N samples repeated
+    for ever: exact at any fraction of a sample, so periodic by construction."""
+    m = np.arange(M + 1)
+    P = np.zeros(M + 1, dtype=complex)
+    for s in range(0, tk.size, 64):
+        P += (amp[None, s:s + 64] * np.exp(-2j * np.pi * np.outer(m, tk[s:s + 64]) / N)).sum(axis=1)
+    return P
+
+
 def gen_engine(high):
+    """The player's two loops: see pulse_engine."""
+    if high:
+        return pulse_engine(ENGINE_N, 110.0, 5502, [0.050, -0.035, 0.025, -0.040], [0.006, -0.004, 0.003, -0.005],
+                            0.030, 0.004, 9000.0, (60.0, 230.0, 2600.0),
+                            (0.55, [(118.0, 2.2, 0.85), (480.0, 3.0, 0.95), (1010.0, 4.0, 1.15),
+                                    (2150.0, 5.0, 0.85), (3500.0, 6.0, 0.40)]),
+                            (500.0, 4500.0), 0.085, 7000.0)
+    return pulse_engine(ENGINE_N, 55.0, 5501, [0.150, -0.100, 0.060, -0.110], [0.014, -0.010, 0.006, -0.010],
+                        0.050, 0.008, 6000.0, (30.0, 105.0, 1500.0),
+                        (0.50, [(60.0, 2.0, 0.90), (205.0, 2.6, 0.75), (430.0, 3.5, 1.05),
+                                (900.0, 4.5, 0.80), (1700.0, 5.0, 0.30)]),
+                        (250.0, 2400.0), 0.11, 3600.0)
+
+
+def pulse_engine(N, f0, seed, pat, tpat, drift, tdrift, fmax, poles, body_res, hiss_band, hiss, lp):
     """A train of exhaust pulses, one per firing, summed straight into the
     spectrum (so each can sit at a fractional sample), then shaped by a source
     roll-off and a few pipe resonances. Pulse strength and timing follow a
-    four-firing pattern (the half-order lump of uneven banks) plus a slow
-    drift; both are periodic over the loop, so the loop is too."""
-    N = ENGINE_N
+    firing pattern (pat, tpat: the half-order lump of uneven banks) plus a
+    slow drift; both are periodic over the loop, so the loop is too.
+    poles: the source's high-pass and two low-pass corners, Hz. body_res: a
+    flat floor and (F, Q, gain) resonances. hiss_band, hiss: the combustion
+    noise's band and level. lp: the last low-pass, Hz."""
     T = N / SR
-    f0 = 110.0 if high else 55.0
     ncyc = int(round(f0 * T))
-    rs = rng(5502 if high else 5501)
+    rs = rng(seed)
     k = np.arange(ncyc)
-    if high:
-        pat = np.array([0.050, -0.035, 0.025, -0.040])
-        tpat = np.array([0.006, -0.004, 0.003, -0.005])
-        drift, tdrift, fmax = 0.030, 0.004, 9000.0
-    else:
-        pat = np.array([0.150, -0.100, 0.060, -0.110])
-        tpat = np.array([0.014, -0.010, 0.006, -0.010])
-        drift, tdrift, fmax = 0.050, 0.008, 6000.0
-    amp = 1.0 + pat[k % 4] + drift * periodic_noise(ncyc, rs, 24)
-    jit = tpat[k % 4] + tdrift * periodic_noise(ncyc, rs, 40)
+    pat = np.array(pat)
+    tpat = np.array(tpat)
+    amp = 1.0 + pat[k % pat.size] + drift * periodic_noise(ncyc, rs, 24)
+    jit = tpat[k % tpat.size] + tdrift * periodic_noise(ncyc, rs, 40)
     tk = (k + jit) * (N / ncyc)
     M = int(fmax * T)
     m = np.arange(M + 1)
-    P = np.zeros(M + 1, dtype=complex)
-    for s in range(0, ncyc, 64):
-        P += (amp[None, s:s + 64] * np.exp(-2j * np.pi * np.outer(m, tk[s:s + 64]) / N)).sum(axis=1)
+    P = pulse_spectrum(N, tk, amp, M)
     f = m / T
     jf = 1j * f
     def reson(F, Q, g):
         return g / (1.0 - (f / F) ** 2 + jf / (F * Q))
-    if high:
-        src = (jf / 60.0) / (1.0 + jf / 60.0) / (1.0 + jf / 230.0) / (1.0 + jf / 2600.0)
-        body = (0.55 + reson(118.0, 2.2, 0.85) + reson(480.0, 3.0, 0.95) + reson(1010.0, 4.0, 1.15)
-                + reson(2150.0, 5.0, 0.85) + reson(3500.0, 6.0, 0.40))
-    else:
-        src = (jf / 30.0) / (1.0 + jf / 30.0) / (1.0 + jf / 105.0) / (1.0 + jf / 1500.0)
-        body = (0.50 + reson(60.0, 2.0, 0.90) + reson(205.0, 2.6, 0.75) + reson(430.0, 3.5, 1.05)
-                + reson(900.0, 4.5, 0.80) + reson(1700.0, 5.0, 0.30))
+    p_hp, p_lp1, p_lp2 = poles
+    src = (jf / p_hp) / (1.0 + jf / p_hp) / (1.0 + jf / p_lp1) / (1.0 + jf / p_lp2)
+    floor, res = body_res
+    body = floor
+    for F, Q, g in res:
+        body = body + reson(F, Q, g)
     X = np.zeros(N // 2 + 1, dtype=complex)
     X[:M + 1] = P * src * body
     X[0] = 0.0
@@ -572,14 +594,87 @@ def gen_engine(high):
     E[:M + 1] = P / (1.0 + jf / (0.6 * f0))
     env = np.fft.irfft(E, N)
     env = np.clip(env / peak(env), 0.0, None) ** 1.5
-    lo, hi = (500.0, 4500.0) if high else (250.0, 2400.0)
+    lo, hi = hiss_band
     nz = fftfilt(rs.standard_normal(N), lambda fr: H_hp(fr, lo, 2) * H_lp(fr, hi, 2))
     nz = nz * (0.35 + env)
     nz /= rms(nz)
-    y = tone + (0.085 if high else 0.11) * nz
+    y = tone + hiss * nz
     y = np.tanh(0.55 * y) / 0.55                      # a little compression of the pulse tops
-    y = fftfilt(y, lambda fr: H_hp(fr, 22.0, 2) * H_lp(fr, 7000.0 if high else 3600.0, 2))
+    y = fftfilt(y, lambda fr: H_hp(fr, 22.0, 2) * H_lp(fr, lp, 2))
     y *= undb(-17.0) / rms(y)
+    if peak(y) > undb(-3.0):
+        y *= undb(-3.0) / peak(y)
+    return y
+
+
+# --------------------------------------------------------------------------
+# the other cars (scripts/drive.rhai hangs one loop on each car on the road)
+# --------------------------------------------------------------------------
+RIVAL_F0 = 110.0           # rival.ogg's firing fundamental: 352 firings in ENGINE_N
+TRAFFIC_N = 88192          # 2 s less 8 samples, a multiple of 64
+TRAFFIC_V = 35.0           # the road speed traffic.ogg is recorded at, m/s
+
+
+def gen_rival():
+    """A rival's engine: the player's kind of car, but a six with a straight
+    pipe, so it reads as someone else's on the grid and alongside. Even
+    firing (six to the cycle, a light uneven lump), the box resonance higher
+    and harder than the player's, more combustion rasp. Played by
+    drive.rhai at f / RIVAL_F0, f from a rival's speed through the gears."""
+    return pulse_engine(ENGINE_N, RIVAL_F0, 5503, [0.090, -0.060, 0.030, -0.080, 0.050, -0.030],
+                        [0.010, -0.006, 0.004, -0.009, 0.006, -0.005],
+                        0.040, 0.006, 9000.0, (70.0, 300.0, 3400.0),
+                        (0.45, [(150.0, 2.4, 0.80), (620.0, 3.2, 1.00), (1350.0, 4.5, 1.25),
+                                (2800.0, 5.5, 0.90), (4300.0, 7.0, 0.45)]),
+                        (700.0, 6000.0), 0.16, 8000.0)
+
+
+def gen_traffic():
+    """A road car going by at TRAFFIC_V: what is heard of it is the tyres.
+    Roar: noise through the tread's air-pumping band (800 Hz to 1.3 kHz)
+    and the tyre cavity (230 Hz). Whine: the tread blocks striking the road,
+    a pulse each, 51 blocks a turn in three pitch lengths (as tyres are
+    made, to spread the tone), 35 turns in the loop, so a tone near 890 Hz
+    that is a pitch, not a hiss: it is what a listener hears bend as the car
+    goes by. Under it a four at cruise (80 Hz firing, muffled) and some air.
+    Played at (v / TRAFFIC_V)^0.75 by drive.rhai."""
+    N = TRAFFIC_N
+    T = N / SR
+    rs = rng(7101)
+    # tread: pitch sequencing of three block lengths, the same each turn
+    turns = 35
+    seq = rs.choice([0.88, 1.0, 1.12], 51)
+    seq = seq / seq.sum()
+    edges = np.concatenate([[0.0], np.cumsum(seq)[:-1]])
+    tk = ((np.arange(turns)[:, None] + edges[None, :]).ravel() / turns) * N
+    blk = 1.0 + 0.25 * rs.standard_normal(51)                  # some blocks hit harder, every turn
+    amp = (np.tile(blk, turns) * (1.0 + 0.15 * periodic_noise(tk.size, rs, 30)))
+    M = int(7000.0 * T)
+    P = pulse_spectrum(N, tk, amp, M)
+    f = np.arange(M + 1) / T
+    X = np.zeros(N // 2 + 1, dtype=complex)
+    X[:M + 1] = P * (H_peak(f, 950.0, 1.6) + 0.35 * H_peak(f, 1900.0, 2.5)) * H_hp(f, 300.0, 2)
+    X[0] = 0.0
+    whine = np.fft.irfft(X, N)
+    whine /= rms(whine)
+    # roar: the air the tread pumps, breathing with the road surface
+    roar = fftfilt(rs.standard_normal(N),
+                   lambda fr: (H_peak(fr, 1050.0, 0.9) + 0.6 * H_peak(fr, 230.0, 4.0)
+                               + 0.25 * H_hp(fr, 2500.0, 2)) * H_hp(fr, 90.0, 2) * H_lp(fr, 6500.0, 2))
+    roar /= rms(roar)
+    roar *= 1.0 + 0.30 * periodic_noise(N, rs, 30, 3)
+    # the engine: a four at cruise, under the bonnet and behind the tyres
+    eng = pulse_engine(N, 80.0, 7102, [0.10, -0.05, 0.08, -0.06], [0.008, -0.006, 0.004, -0.007],
+                       0.04, 0.006, 3000.0, (40.0, 140.0, 900.0),
+                       (0.5, [(85.0, 2.0, 0.9), (260.0, 2.5, 0.8), (520.0, 3.0, 0.5)]),
+                       (200.0, 1500.0), 0.08, 1200.0)
+    eng /= rms(eng)
+    air = fftfilt(rs.standard_normal(N), lambda fr: H_hp(fr, 1500.0, 1) * H_lp(fr, 9000.0, 2))
+    air /= rms(air)
+    y = 1.0 * roar + 0.55 * whine + 0.50 * eng + 0.18 * air
+    y = np.tanh(0.6 * y / rms(y)) / 0.6
+    y = fftfilt(y, lambda fr: H_hp(fr, 40.0, 2) * H_lp(fr, 9000.0, 2))
+    y *= undb(-15.0) / rms(y)
     if peak(y) > undb(-3.0):
         y *= undb(-3.0) / peak(y)
     return y
@@ -1478,6 +1573,8 @@ SOUNDS = {
     "wind": (gen_wind, "loop", 6),
     "skid": (gen_skid, "loop", 6),
     "offroad": (gen_offroad, "loop", 6),
+    "rival": (gen_rival, "loop", 6),
+    "traffic": (gen_traffic, "loop", 6),
     "music_drive": (gen_music_drive, "loop", 6),
     "music_title": (gen_music_title, "loop", 6),
     "count_beep": (gen_count_beep, "shot", 6),
@@ -1577,7 +1674,7 @@ def verify(names):
             r["wrap_ogg"] = wrap_report(x)
             if x.shape[1] == src.shape[1]:
                 r["codec_snr_db"] = db(rms(src) / max(rms(x - src), 1e-12))
-        if name.startswith("engine"):
+        if name.startswith("engine") or name == "rival":
             r["fft_peaks"] = fft_peaks(x)
             r["fft_peaks_pcm"] = fft_peaks(src)
         if name in SPECTROGRAMS:
