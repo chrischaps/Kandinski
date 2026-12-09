@@ -33,6 +33,7 @@ tools/        generators, shot.sh (one deterministic frame), sheet.py (contact s
               tour_check.py (every event driven by the autopilot: the regression test, and --calibrate)
               menu_flow.py (a scripted path through the menus, with frames and the save it leaves)
               touch_check.py (scripted fingers on phone- and tablet-shaped windows: handling numbers + a taps-only menu path)
+              voices.py (an event with its mix kept: each pass's Doppler, sides, a spectrogram, in snapshots/voices/)
               web_touch.mjs (the web export in Chrome over CDP with touch emulation: the same path, perf line, console)
 flint.toml    the project root: id (= input.toml's game_id), schemas, main scene, and [packages]:
               the engine packages the game uses. Using a component or script function of a
@@ -61,6 +62,7 @@ python tools/tour_check.py --calibrate [n ...]   # re-measure and rewrite script
 python tools/capture.py x.png 9 autopilot=True start_event=8 start_stage=0 start_speed=70   # a frame inside an event's section
 python tools/menu_flow.py first --save clean --inputs snapshots/tour/flow_first.txt --until 24.6 --every 0.5
 python tools/touch_check.py [drive|flow] [phone|tablet]   # fingers, natively: numbers and frames in snapshots/touch/
+python tools/voices.py [event] [seconds] [--shake]        # the other cars heard: passes, Doppler, sides (default 12, the densest)
 engine/target/release/flint.exe export web . --out captures/web ; python -m http.server 8765 -d captures/web
 node tools/web_touch.mjs "http://127.0.0.1:8765/?game=afterglow&perf=1" snapshots/web_touch phone   # fingers, in Chrome
 ```
@@ -228,6 +230,21 @@ in an `auto` scene while it holds it (steer, pedals, handbrake, boost).
   `LOOPS`) and drive.rhai starts them (`play_audio` / `stop_audio`, Flint
   #2069: see the pulse below). Flint pauses any loop at volume 0 and resumes
   it where it stopped (#138), so a loop faded out waits; it does not run on.
+- **The other cars are heard** (#7): drive.rhai's traffic loop hangs a loop
+  on each car on the road (`play_sound_on`, `doppler: 1.0`, group and bus
+  `traffic`; `traffic.ogg` is tyres, `rival.ogg` an engine through the
+  player's gearbox) from the countdown's second frame to the run's end. The
+  countdown's first frame calls `reset_style_history()`: it is a cut (from
+  the attract camera, or onto a reloaded road), and the mixer only ignores a
+  move of over half the speed of sound in a frame, so it would otherwise
+  hear the ears' jump as motion (smoothed over about 0.25 s; not measured
+  here). A loop asked for before its sound has landed (the web's late
+  bundle) never starts, so one not playing after 0.5 s is asked for again.
+  A hidden car behind the camera is still moved (straight on
+  from tile 0) so its sound goes on past the ears. The bus is declared in
+  flint.toml; audio.rhai sets its level (`TRAFFIC_LEVEL` x the SFX setting).
+  A bump or crash with a car is played at the car (`event_placed`,
+  `event_x/y/z`). `tools/voices.py` measures it; `telemetry` scenes log `TV`.
 - **Hearing the mix** (Flint #2076): F3 has an Audio panel (the bus tree with
   each volume and level, every sound playing with who asked for it, one-shots
   refused or stolen, names that are no sound or bus), and a run that asked
