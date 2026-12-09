@@ -1825,7 +1825,9 @@ fn on_update() {
     set_post_style_param("horizon", "sun_gain", na[2] + (nb[2] - na[2]) * kt);
     set_post_style_param("horizon", "stripes", na[3] + (nb[3] - na[3]) * kt);
     set_post_style_param("horizon", "rings", na[4] + (nb[4] - na[4]) * kt);
-    set_post_style_param("horizon", "stars", (na[5] + (nb[5] - na[5]) * kt) * (1.0 + 1.2 * high_now));
+    // held to the param's 0..2 (styles/horizon.shader.toml): Flint clamps
+    // there anyway, and warns at every value past it
+    set_post_style_param("horizon", "stars", clamp((na[5] + (nb[5] - na[5]) * kt) * (1.0 + 1.2 * high_now), 0.0, 2.0));
     set_post_style_param("horizon", "glow_gain", (na[6] + (nb[6] - na[6]) * kt) * (1.0 + 0.45 * kick_now));
     set_post_style_param("horizon", "haze", na[7] + (nb[7] - na[7]) * kt);
     set_post_style_param("horizon", "sun_x", sun_lean);
@@ -1886,7 +1888,8 @@ fn on_update() {
         set_camera_roll(clamp(-roll * 0.30 - c0 * 0.10 * sp1, -0.035, 0.035));
     }
     set_post("radial_blur", clamp((sp1 - 0.6) * 0.3 + boost_s * 0.07, 0.0, 0.18));
-    set_post_style_param("crt", "aberration", (0.5 + 1.6 * sp1 * sp1 + shake * shake_amt * 3.0 + boost_s * 2.0) * fx_amt);
+    // held to the param's 0..4 (styles/crt.shader.toml), as Flint would
+    set_post_style_param("crt", "aberration", clamp((0.5 + 1.6 * sp1 * sp1 + shake * shake_amt * 3.0 + boost_s * 2.0) * fx_amt, 0.0, 4.0));
 
     // ═══ telemetry ══════════════════════════════════════════════
     if telemetry {

@@ -222,8 +222,19 @@ in an `auto` scene while it holds it (steer, pedals, handbrake, boost).
   functions. on_update is one long function on purpose; helpers are pure.
   Ints and floats never mix (`i.to_float()`, `x.to_int()`).
 - One-shots are named by path here (`play_sound("audio/crash.ogg")`); the
-  bare stem works too since Flint #629. Loops are `audio_source` entities at
-  volume 0; audio.rhai only moves volume and pitch.
+  bare stem works too since Flint #629. Loops are `audio_source` entities
+  that autoplay at volume 0, and audio.rhai only moves volume and pitch. That
+  is this game's choice: since Flint #2069 a source can be `autoplay = false`
+  and started with `play_audio` / `stop_audio`.
+- **Hearing the mix** (Flint #2076): F3 has an Audio panel (the bus tree with
+  each volume and level, every sound playing with who asked for it, one-shots
+  refused or stolen, names that are no sound or bus), and a run that asked
+  for a sound ends with `[sound]` lines in the log (sounds started, voices at
+  once, by bus, unknown names; `--perf-report` has them as `sound`). A run
+  with `--frame-step` (every tool here) no longer plays through the speakers
+  since Flint #2067: it mixes on the game clock with no device, and
+  `--sound-out FILE` writes that mix as a WAV. The tools' `--music-volume 0
+  --sfx-volume 0` are redundant now.
 - HUD lettering has two helpers. `neon_text` has a real `glow` (Flint #626:
   one cached picture a label, rebuilt when the text, its size or the glow
   changes, about a millisecond each): words and slow counters only, and keep

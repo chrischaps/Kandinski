@@ -1,7 +1,10 @@
 // audio.rhai — the car's voice, the air, and the radio.
 //
 // Loops are audio_source entities that autoplay at volume 0; this script
-// only moves their volume and pitch (Flint's components have no play/stop).
+// only moves their volume and pitch. That is a choice, not a limit: since
+// Flint #2069 a source can be `autoplay = false` and started and stopped with
+// play_audio / stop_audio, but a loop that never stops keeps every crossfade
+// and the pulse's music clock where they are.
 // One-shots answer the events scripts/drive.rhai publishes in game_state.
 //
 // Engine: two loops recorded at exact fundamentals (tools/gen_audio.py:

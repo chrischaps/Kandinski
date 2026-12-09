@@ -29,7 +29,7 @@
 //! | the scene builds | new | `scene-load` |
 //! | each inline `particle_emitter` against the emitter's reader (its keys, its values parse and resolve); replaces the schema's form checks of it | new (#690, [`scene`]) | `bad-emitter` |
 //! | every particle effect file a scene can see, and every one a folder holds, loads as the loader loads it; a `particle_effect` whose file doesn't is an error at the entity | new (#1724, [`effects`]) | `bad-effect` `missing-asset` |
-//! | the assets a scene names by kind, through the resolver | new ([`scene::ASSET_FIELDS`]) | `missing-asset` |
+//! | the assets a scene names by kind, through the resolver | new ([`scene::ASSET_FIELDS`], and each field a schema types `asset` with `kind = "files"`, #1680) | `missing-asset` |
 //! | the procgen spec behind a model or texture parses | new | `bad-spec` |
 //! | the input config is there and parses | new | `missing-asset` `bad-input-config` |
 //! | every other file a scene, prefab, effect, glyph set, chunk, style or script names | `flint bundle` | `missing-file` `toml-parse` |
@@ -402,8 +402,8 @@ fn project_of(path: &Path) -> (Project, Vec<Diagnostic>) {
         Ok(project) => {
             let point =
                 flint_player::packages::registry().point::<flint_package::sound::SoundPoint>();
-            let buses = match point.map_or(Ok(()), |p| (p.check_buses)(&project)) {
-                Ok(()) => Vec::new(),
+            let buses = match point.map_or(Ok(Vec::new()), |p| (p.buses)(&project, None)) {
+                Ok(_) => Vec::new(),
                 Err(e) => vec![Diagnostic::error(codes::BAD_MANIFEST, e)
                     .file(from_here(&project.manifest_path()))
                     .hint("the game plays with the built-in buses, sfx and music")],
@@ -501,6 +501,8 @@ pub fn run(subject: &Subject, checks: Checks) -> Report {
     let mut loaded: BTreeMap<PathBuf, Rc<SceneSchemas>> = BTreeMap::new();
     let mut files: BTreeSet<String> = subject.files.iter().cloned().collect();
     let mut scenes = Vec::new();
+    // What each scene's check asked the resolver about by schema (#1680)
+    let mut asked = BTreeMap::new();
     // A scene's scripts first, so each is checked with its scene's search
     let mut script_files: Vec<flint_script::check::ScriptFile> = Vec::new();
     // The schemas of the first scene with a `[packages]` (#1334): the
@@ -568,6 +570,7 @@ pub fn run(subject: &Subject, checks: Checks) -> Report {
         }
         found.extend(scene.diagnostics);
         allowed += scene.allowed;
+        asked.insert(key.clone(), scene.asked);
         if subject.follow {
             files.extend(
                 scene
@@ -593,7 +596,7 @@ pub fn run(subject: &Subject, checks: Checks) -> Report {
     }
     if checks.files {
         let _span = timing::span(timing::Pass::References);
-        found.extend(references::check(subject, &files));
+        found.extend(references::check(subject, &files, &asked));
         // Every UI document, as load_ui reads it (#731)
         for key in files.iter().filter(|key| key.ends_with(".ui.toml")) {
             found.extend(ui_document(&subject.path(key)));
@@ -601,6 +604,9 @@ pub fn run(subject: &Subject, checks: Checks) -> Report {
     }
     let mut scripts_read = Vec::new();
     if checks.scripts {
+        // What each may call a mixer bus (#2078)
+        let (of_scenes, buses) = scripts::in_one(script_files);
+        script_files = of_scenes;
         // A project's every script, a scene's own
         if !subject.follow {
             script_files.extend(
@@ -624,6 +630,9 @@ pub fn run(subject: &Subject, checks: Checks) -> Report {
         }
         if let Some(dirs) = &dirs {
             with_packages(&mut api, dirs);
+        }
+        if let Some(buses) = buses {
+            api.with_buses(buses);
         }
         let (diagnostics, read) = scripts::check(&api, script_files);
         found.extend(diagnostics);
@@ -702,6 +711,7 @@ pub fn scene(
     scene::SceneFound {
         diagnostics: found,
         reached: Vec::new(),
+        asked: Default::default(),
         allowed,
     }
 }
