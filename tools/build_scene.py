@@ -154,9 +154,14 @@ source = "hud.rhai"
 source = "audio.rhai"
 '''
 
-LOOPS = [("snd_engine_low", "engine_low", "sfx"), ("snd_engine_high", "engine_high", "sfx"),
-         ("snd_wind", "wind", "sfx"), ("snd_skid", "skid", "sfx"), ("snd_offroad", "offroad", "sfx"),
-         ("snd_music_drive", "music_drive", "music"), ("snd_music_title", "music_title", "music")]
+# (entity, sound, bus, autoplay). The car's loops play from the first frame at
+# volume 0; the two music loops wait for scripts/drive.rhai's play_audio
+# ("the radio"), so each starts from its top on cue and the pulse's clock has
+# a known zero.
+LOOPS = [("snd_engine_low", "engine_low", "sfx", True), ("snd_engine_high", "engine_high", "sfx", True),
+         ("snd_wind", "wind", "sfx", True), ("snd_skid", "skid", "sfx", True),
+         ("snd_offroad", "offroad", "sfx", True),
+         ("snd_music_drive", "music_drive", "music", False), ("snd_music_title", "music_title", "music", False)]
 
 
 # The player's car: a root the script places and yaws, a body that rolls,
@@ -217,10 +222,10 @@ def build(autopilot=False, start_stage=0, start_speed=0.0, manual=False, telemet
                        start_event=int(start_event), ap_style=int(ap_style), no_clock=b(no_clock),
                        persist=b(persist), ap_assist=b(ap_assist), ghost_rivals=b(ghost_rivals),
                        pulse=float(pulse))]
-    o.append("# ── Audio loops: autoplay at volume 0, scripts/audio.rhai fades them ──")
-    for ent, f, bus in LOOPS:
+    o.append("# ── Audio loops at volume 0: scripts/audio.rhai fades them, drive.rhai cues the music ──")
+    for ent, f, bus, auto in LOOPS:
         o.append(f'[entities.{ent}]\n[entities.{ent}.audio_source]\nfile = "audio/{f}.ogg"\nloop = true\n'
-                 f'autoplay = true\nspatial = false\nvolume = 0.0\nbus = "{bus}"\n')
+                 f'autoplay = {b(auto)}\nspatial = false\nvolume = 0.0\nbus = "{bus}"\n')
 
     o.append("# ── The car ──")
     o.append('[entities.car]\n[entities.car.transform]\nposition = [0, 0, 0]\n')
