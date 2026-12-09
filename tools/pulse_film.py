@@ -21,12 +21,15 @@ read from scripts/drive.rhai. Once Flint reports 0 for a stepped mix the pulse
 reads the mixer as it is, and `--lag 0` is the film in step with no trim.
 
 The sound is the game's mix at the game's level: the engine's note, the
-tyres, the wind, the passes, the checkpoint chime and the music, each where
-the game plays it. Options:
+tyres, the wind, the other cars coming and going (their own bus under sfx),
+the passes and the music, each where the game plays it (a checkpoint chime
+only in a run by the rules: an auto_s scene has none). The music is the radio
+from the frame drive.rhai started it, at the very mixer position the pulse
+read (Kandinski #6). Options:
 
   --music-only    the sfx bus muted for the run (`--sfx-volume 0`): the game's
                   music alone, as it plays it (the Composition film, which is
-                  about the pulse)
+                  about the pulse; the other cars' bus is under sfx, so it goes too)
   --sfx-volume X  the sfx bus scaled for the run (a take whose effects clip)
   --lag S         the sound's delay under the picture (default: drive.rhai's PULSE_LAG)
   --twice         film it a second time and compare samples and frames

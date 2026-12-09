@@ -133,8 +133,10 @@ the game's folder is read once, on the first launch after the move.
   into a table of what each sixteenth holds. On each kick a crest of light
   runs down the road grid away from the car, city windows and the trees' trim
   lines take it as it passes, the sun swells and a ring leaves its rim on the
-  beat; the bright sixteenths wake the stars. Desktop only for now: the web
-  player cannot yet tell a script where its music is.
+  beat; the bright sixteenths wake the stars. The road reads the music's own
+  clock from the mixer, so it stays on the beat however long you sit in the
+  menus, on the desktop and in the browser; each run's music starts with its
+  countdown.
 - **Scenery is type.** Palms, pines, towers and mountains carry Flint's
   per-entity ASCII style with edge glyphs; `display_bloom` makes them tubes.
 - **Everything else is generated**: models by `tools/gen_models.py` and

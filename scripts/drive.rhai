@@ -302,12 +302,16 @@ let id_tile = [];
 let tile_seg = [];
 
 // ── the pulse: the world moves with the music ──
-// The two music loops start with the scene and never stop (audio.rhai only
-// moves their volume), so the music's place is the time this script has
-// run. scripts/lib/beat.rhai (tools/gen_beat.py, measured from the OGGs)
-// says what each sixteenth holds. Flint has no playback clock to ask, so
-// this is two clocks agreeing, not one: PULSE_LAG is the trim between them.
-const PULSE_LAG = 0.03;      // s the picture waits for the sound card
+// The radio starts on cue ("the radio", by the pulse in on_update): the
+// title loop under the title and its menus, the drive loop from the
+// countdown, each from its top. The pulse asks the mixer where the loop it
+// hears is (audio_position: wrapped, and paused with the loop whenever the
+// engine pauses a loop at volume 0), and scripts/lib/beat.rhai
+// (tools/gen_beat.py, measured from the OGGs) says what each sixteenth
+// holds. The picture shows the music as it is heard: the mix reaches the
+// ear audio_output_latency() later where the platform says (the browser),
+// PULSE_LAG later where it doesn't (the desktop).
+const PULSE_LAG = 0.03;      // s from the mix to the speakers on the desktop: an estimate
 const WAVE_V = 170.0;        // m/s: how fast a hit's light runs down the road, away from the car
 const GRID_GAIN = 2.4;       // grid radiance added at the crest of a full kick
 // what the roadside shows of it: windows (tools/gen_models.py's tower
@@ -318,13 +322,12 @@ const PINE_TRIM = [0.3, 1.0, 0.85];
 const TRIM_GAIN = 1.1;
 let beat_drive = #{};
 let beat_title = #{};
-let mus_t = 0.0;             // seconds the loops have played
+let radio = "";              // the loop that is on: title | drive ("" before the first frame)
 let pulse_amt = 1.0;         // 0 off to 1 full: game_state.pulse, a setting hud.rhai owns
 let echo_s = 0.0;            // how much kick there has been lately: the sun's rings
 let tile_grid = [];          // each tile's grid colour before the pulse
 let palm_trim = [0.5, 0.1, 0.4];   // the palms' ring colour at rest (the theme's accent)
 let pulse_lit = false;       // the roadside is wearing pulse colours
-let pulse_ok = true;         // false on the web: its music starts when its late bundle lands, a moment no script can see
 let id_pool = [];
 let pool_size = [];
 let used_prev = [];
@@ -333,6 +336,8 @@ let id_traffic = [];
 let id_rival_body = [];
 let id_mount = [];
 let id_car = -1;
+let id_mdrive = -1;          // snd_music_drive: the radio's two loops, the pulse's clock
+let id_mtitle = -1;          // snd_music_title
 let id_body = -1;
 let id_wheel = [];
 let vis_x = [];
@@ -344,6 +349,17 @@ let tr_pos = [];
 let tr_x = [];
 let tr_v = [];
 let tr_side = [];
+// The cars are heard (#7): one loop on each car on the road, hung on its
+// entity (play_sound_on) on the `traffic` bus, so the mixer places it and
+// gives it its Doppler from how it moves past the camera. Only in a run
+// (countdown and drive); the bus's level is audio.rhai's.
+let tr_snd = [];             // each car's loop: its handle, or -1 while it has none
+let tr_load = [];            // rivals: how hard each pulls, 0-1, which is how loud it is
+let tr_vlast = [];           // rivals: last frame's speed, to tell that
+let tr_snd_t = [];           // when each car's loop was asked for
+let voices_on = false;       // some car has a loop playing
+let TRAFFIC_V = 35.0;        // the road speed traffic.ogg is recorded at (tools/gen_audio.py)
+let RIVAL_F0 = 110.0;        // rival.ogg's firing note, Hz
 
 fn lcg(s) { (s * 1103515245 + 12345) % 2147483648 }
 fn unit(s) { s.to_float() / 2147483648.0 }
@@ -565,11 +581,14 @@ fn on_init() {
     }
     for i in 0..id_traffic.len() {
         tr_pos.push(0.0); tr_x.push(0.0); tr_v.push(40.0); tr_side.push(1.0); tr_shown.push(true);
+        tr_snd.push(-1); tr_load.push(0.0); tr_vlast.push(0.0); tr_snd_t.push(0.0);
     }
     for i in 0..pl::N_MOUNT { id_mount.push(get_entity(`mount_${i}`)); }
     towers_styled = has_component(id_pool[5][0], "ascii_style");
     id_car = get_entity("car");
     id_body = get_entity("car_body");
+    id_mdrive = get_entity("snd_music_drive");
+    id_mtitle = get_entity("snd_music_title");
     for n in ["wheel_fl", "wheel_fr", "wheel_rl", "wheel_rr"] { id_wheel.push(get_entity(n)); }
     // nothing here casts a shadow, and thin neon lines want every sample
     // (render quality is a setting: hud.rhai applies it)
@@ -602,7 +621,6 @@ fn on_init() {
     beat_drive = bt::drive();
     beat_title = bt::title();
     pulse_amt = get_field(me, "game_state", "pulse");
-    pulse_ok = gpu_info().platform != "web";
 
     // ---- the save: version 2, every key optional ------------------
     //   save_version, hi_score (arcade), endless_best, paint,
@@ -642,7 +660,6 @@ fn on_init() {
 }
 
 fn on_update() {
-    mus_t += delta_time();       // the loops play from the scene's first frame
     if !ready { return; }
     let me = self_entity();
     let dt = min(delta_time(), 0.05);
@@ -654,6 +671,7 @@ fn on_update() {
     frame_n += 1;
     let ev = "";
     let ev_val = 0.0;
+    let ev_at = [];              // where a bump or crash with another car was: audio.rhai plays it there
     let end_why = "";            // goal | time | crash | late: the run ended this frame
 
     // ═══ mode ═══════════════════════════════════════════════════
@@ -664,7 +682,7 @@ fn on_update() {
     if is_action_just_pressed("menu_left") { nav_x = -1; } else if is_action_just_pressed("menu_right") { nav_x = 1; }
     if is_action_just_pressed("menu_up") { nav_y = -1; } else if is_action_just_pressed("menu_down") { nav_y = 1; }
     // the settings (hud.rhai owns them: the Settings screen, the save, the M key)
-    let pulse_set = if pulse_ok { get_field(me, "game_state", "pulse") } else { 0.0 };
+    let pulse_set = get_field(me, "game_state", "pulse");
     if pulse_set <= 0.0 && pulse_amt > 0.0 {
         // switched off: every tile takes its own colour back
         for j in 0..NT { tile_seg[j] = -1; }
@@ -1376,15 +1394,32 @@ fn on_update() {
     let py = yb + 0.5 * f * ((yc - ya) + f * ((2.0 * ya - 5.0 * yb + 4.0 * yc - yd) + f * (3.0 * (yb - yc) + yd - ya)));
     let slope0 = 0.5 * ((yc - ya) + f * (2.0 * (2.0 * ya - 5.0 * yb + 4.0 * yc - yd) + 3.0 * f * (3.0 * (yb - yc) + yd - ya))) / SEG;
 
+    // ═══ the radio ══════════════════════════════════════════════
+    // The title loop plays under the title and its menus, the drive loop from
+    // the countdown to the results. A loop coming on starts from its top and
+    // the other fades out, so a run's music starts with its countdown. RETRY
+    // and a restart carry on mid-song: the drive loop is on already.
+    // audio.rhai moves the volumes; the starts are here because the pulse's
+    // clock starts where its loop does.
+    let p_title = mode == "title" || mode == "tour" || mode == "brief" || mode == "settings";
+    let want_radio = if p_title { "title" } else { "drive" };
+    if want_radio != radio {
+        radio = want_radio;
+        if p_title { play_audio(id_mtitle); stop_audio(id_mdrive, 1.5); }
+        else { play_audio(id_mdrive); stop_audio(id_mtitle, 1.5); }
+    }
+
     // ═══ the pulse ══════════════════════════════════════════════
     // where the music is, and what this sixteenth and the two before it
-    // hold: a hit is full at its start and dies away over the next few
-    let p_title = mode == "title" || mode == "tour" || mode == "brief" || mode == "settings";
+    // hold: a hit is full at its start and dies away over the next few.
+    // Until the loop has been mixed (-1) the world holds still.
     let p_stp = if p_title { beat_title.step } else { beat_drive.step };
     let p_n = if p_title { beat_title.n } else { beat_drive.n };
     let p_kick = if p_title { beat_title.kick } else { beat_drive.kick };
     let p_high = if p_title { beat_title.high } else { beat_drive.high };
-    let p_mt = mus_t - PULSE_LAG;
+    let p_pos = audio_position(if p_title { id_mtitle } else { id_mdrive });
+    let p_lat = audio_output_latency();
+    let p_mt = p_pos - (if p_lat >= 0.0 { p_lat } else { PULSE_LAG });
     let p_sf = p_mt / p_stp + p_n.to_float() * 8.0;
     let p_si = floor(p_sf).to_int();
     let p_fr = p_sf - p_si.to_float();
@@ -1396,7 +1431,8 @@ fn on_update() {
         kick_now = max(kick_now, p_kick[i].to_float() * fall);
         high_now = max(high_now, p_high[i].to_float() * fall);
     }
-    kick_now *= pulse_amt / 9.0; high_now *= pulse_amt / 9.0;
+    let p_live = if p_pos >= 0.0 { pulse_amt / 9.0 } else { 0.0 };   // still until the loop is mixed
+    kick_now *= p_live; high_now *= p_live;
     echo_s += (kick_now - echo_s) * ease(if kick_now > echo_s { 14.0 } else { 0.6 }, dt);
 
     // ═══ lay the road ═══════════════════════════════════════════
@@ -1462,7 +1498,7 @@ fn on_update() {
             let f1 = 1.0 / (1.0 + 1.1 * x1 + 0.6 * x1 * x1);
             let f2 = 1.0 / (1.0 + 1.1 * x2 + 0.6 * x2 * x2);
             let i0 = si % p_n; let i1 = (si - 1) % p_n; let i2 = (si - 2) % p_n;
-            let far = pulse_amt / 9.0 * (1.0 - 0.45 * min(d / 450.0, 1.0));
+            let far = p_live * (1.0 - 0.45 * min(d / 450.0, 1.0));
             w = max(p_kick[i0].to_float() * f0, max(p_kick[i1].to_float() * f1, p_kick[i2].to_float() * f2)) * far;
             wh = max(p_high[i0].to_float() * f0, max(p_high[i1].to_float() * f1, p_high[i2].to_float() * f2)) * far;
             let m = 1.0 + GRID_GAIN * w;
@@ -1627,6 +1663,19 @@ fn on_update() {
     let reach = (NT - BACK - 3).to_float() * SEG;
     let draft_t = 0.0;
     let tf = cur.traffic;
+    // The voices play through a run: from the countdown's second frame (its
+    // first is a cut, from the attract camera or a reloaded road, and the
+    // mixer is told so: no Doppler is heard across it) to the run's end,
+    // when they fade with the run. A restart is a new run.
+    let voiced = !attract && (mode == "countdown" || mode == "drive");
+    let fresh_run = mode == "countdown" && mode_t == 0.0;
+    if voices_on && (!voiced || fresh_run) {
+        stop_sound_group("traffic", if fresh_run { 0.2 } else { 0.8 });
+        for t in 0..NTR { tr_snd[t] = -1; }
+        voices_on = false;
+    }
+    if fresh_run { reset_style_history(); }
+    let hear = voiced && !fresh_run;
     for t in 0..NTR {
         let id = id_traffic[t];
         let rival = t >= NTF;
@@ -1634,6 +1683,7 @@ fn on_update() {
         if (rival && !race_on) || (!rival && t >= n_act) {
             tr_pos[t] = pos + 5000.0;
             if tr_shown[t] { tr_shown[t] = false; set_visible(id, false); }
+            if tr_snd[t] >= 0 { stop_sound(tr_snd[t], 0.3); tr_snd[t] = -1; }
             continue;
         }
         tr_pos[t] += tr_v[t] * dt;
@@ -1723,11 +1773,90 @@ fn on_update() {
                     }
                     bump_cd = 0.45;
                 }
+                if (ev == "bump" || ev == "crash") && ev_at.is_empty() { ev_at = [wx, wy + 0.6, -rel]; }
             }
-        } else if tr_shown[t] {
-            tr_shown[t] = false;
-            set_visible(id, false);
+        } else {
+            if tr_shown[t] {
+                tr_shown[t] = false;
+                set_visible(id, false);
+            }
+            // Behind the camera the car is hidden, but its sound still
+            // carries it: the entity goes on down the road (straight on
+            // from the last tile kept) until the car is recycled 40 m back,
+            // or a rival is out of earshot. Far ahead it waits, unheard.
+            if rel < 0.0 && rel > -300.0 {
+                let kb = rel / SEG + f + BACK.to_float();
+                set_position(id, vis_x[0] + vis_dx[0] * kb + tr_x[t], vis_y[0] + (vis_y[1] - vis_y[0]) * kb, -rel);
+            }
         }
+        // its voice
+        if hear {
+            // a loop asked for before its sound was there (on the web, before
+            // the late bundle of audio lands) never started: ask again
+            if tr_snd[t] >= 0 && now - tr_snd_t[t] > 0.5 && !is_sound_playing(tr_snd[t]) { tr_snd[t] = -1; }
+            if tr_snd[t] < 0 {
+                tr_vlast[t] = tr_v[t];
+                tr_snd_t[t] = now;
+                // rolloff 1.2 out to 180 m is near enough 1/distance for the
+                // first hundred metres: a car two seconds ahead is heard coming
+                tr_snd[t] = play_sound_on(id, if rival { "audio/rival.ogg" } else { "audio/traffic.ogg" },
+                    #{ looping: true, volume: 0.0, doppler: 1.0, rolloff: 1.2, min_distance: 6.0,
+                       max_distance: if rival { 260.0 } else { 180.0 }, bus: "traffic", group: "traffic" });
+                voices_on = true;
+            }
+            let v = tr_v[t];
+            // each car a little sharp or flat of the next, so two together are two
+            let tune = 0.96 + 0.08 * hash01(t, 11);
+            let pitch = 1.0; let vol = 1.0;
+            if rival {
+                // its revs through the player's gearbox, and how hard it pulls
+                let acc = (v - tr_vlast[t]) / max(dt, 0.001);
+                tr_vlast[t] = v;
+                let rev = 0.0; let g = 1;
+                if mode == "countdown" {
+                    // the grid: everyone blips the throttle, each to their own beat, and
+                    // all are held high for the last of the three counts
+                    let blip = (0.5 + 0.5 * sin(now * (4.1 + 0.9 * (t - NTF).to_float()) + 1.9 * t.to_float())) ** 6.0;
+                    let launch = smooth01((mode_t - 2.2) / 0.5);
+                    rev = 0.17 + 0.48 * max(blip, launch);
+                    tr_load[t] = 0.35 + 0.55 * max(blip, launch);
+                } else {
+                    for k in 1..6 { if v > GEAR_V[k] * 0.965 { g = k + 1; } }
+                    // the clutch slips off the line, as the player's does
+                    rev = clamp(if g == 1 { max(v / GEAR_V[1], 0.50) } else { v / GEAR_V[g] }, 0.17, 1.0);
+                    tr_load[t] += (clamp(0.35 + acc / 6.0, 0.25, 1.0) - tr_load[t]) * ease(5.0, dt);
+                }
+                // the player's engine note (audio.rhai) from the same revs and gear
+                pitch = (50.0 + 140.0 * rev * rev + 4.0 * g.to_float()) / RIVAL_F0 * tune;
+                // five of them round the player: together about as loud as the
+                // player's own engine (tools/voices.py on a race), louder alongside
+                vol = 0.20 + 0.40 * tr_load[t];
+            } else {
+                // what is heard of a road car is its tyres: their note goes with the speed
+                pitch = (max(v, 4.0) / TRAFFIC_V) ** 0.75 * tune;
+                vol = clamp(0.35 + 0.65 * v / 50.0, 0.3, 1.0);
+                // fading as it falls back to where it is recycled, so it never stops dead
+                vol *= smooth01((rel + 40.0) / 22.0);
+            }
+            set_sound_pitch(tr_snd[t], clamp(pitch, 0.25, 3.0));
+            set_sound_volume(tr_snd[t], vol);
+            // tools/voices.py: each car near enough to hear, a line a frame
+            // (the mixer's readings are as this frame began)
+            if telemetry && abs(rel) < 120.0 {
+                let ear = listener_position();
+                let at = get_position(id);
+                log(`TV t=${now} car=${t} rival=${rival} rel=${rel} v=${v} vp=${v_along} pitch=${sound_pitch(tr_snd[t])} heard=${sound_heard_pitch(tr_snd[t])} vol=${vol} sx=${at.x} sy=${at.y} sz=${at.z} ex=${ear.x} ey=${ear.y} ez=${ear.z} shake=${shake} mode=${mode}`);
+            }
+        }
+    }
+    // tools/voices.py: what of the traffic group is still playing, twice a second
+    if telemetry && frame_n % 30 == 0 {
+        log(`TG t=${now} mode=${mode} group=${playing_sounds(#{ group: "traffic" }).len()} bus=${sounds_playing("traffic")}`);
+    }
+    // and how loud the traffic is against the rest, a frame at a time
+    if telemetry {
+        let bt = bus_level("traffic"); let bs = bus_level("sfx"); let bm = bus_level("music"); let al = audio_level();
+        log(`TB t=${now} traffic=${bt.rms} tl=${bt.rms_left} tr=${bt.rms_right} sfx=${bs.rms} music=${bm.rms} all=${al.rms}`);
     }
     draft += (draft_t - draft) * ease(if draft_t > draft { 3.0 } else { 5.0 }, dt);
     if driving && draft > 0.3 {
@@ -1739,7 +1868,7 @@ fn on_update() {
         crash_dir = if px > 0.0 { -1.0 } else { 1.0 }; crash_yaw0 = yaw;
         dir = clamp(dir + crash_dir * 2.5 / max(speed, 10.0), -0.4, 0.4);
         lost = max(lost, drift_score); drift_score = 0.0;
-        ev = "crash"; ev_val = lost; shake = 1.0;
+        ev = "crash"; ev_val = lost; shake = 1.0; ev_at = [];
     }
 
     // ═══ the car ════════════════════════════════════════════════
@@ -1993,5 +2122,11 @@ fn on_update() {
         set_field(me, "game_state", "event", ev);
         set_field(me, "game_state", "event_time", now);
         set_field(me, "game_state", "event_value", ev_val);
+        set_field(me, "game_state", "event_placed", !ev_at.is_empty());
+        if !ev_at.is_empty() {
+            set_field(me, "game_state", "event_x", ev_at[0]);
+            set_field(me, "game_state", "event_y", ev_at[1]);
+            set_field(me, "game_state", "event_z", ev_at[2]);
+        }
     }
 }

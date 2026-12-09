@@ -35,6 +35,7 @@ tools/        generators, shot.sh (one deterministic frame), sheet.py (contact s
               tour_check.py (every event driven by the autopilot: the regression test, and --calibrate)
               menu_flow.py (a scripted path through the menus, with frames and the save it leaves)
               touch_check.py (scripted fingers on phone- and tablet-shaped windows: handling numbers + a taps-only menu path)
+              voices.py (an event with its mix kept: each pass's Doppler, sides, a spectrogram, in snapshots/voices/)
               web_touch.mjs (the web export in Chrome over CDP with touch emulation: the same path, perf line, console)
 flint.toml    the project root: id (= input.toml's game_id), schemas, main scene, and [packages]:
               the engine packages the game uses. Using a component or script function of a
@@ -64,6 +65,7 @@ python tools/capture.py x.png 9 autopilot=True start_event=8 start_stage=0 start
 python tools/pulse_film.py x.mp4 0 34 26.1 --twice   # the chaps.dev hero: stage 1 from 34 s, with the game's sound
 python tools/menu_flow.py first --save clean --inputs snapshots/tour/flow_first.txt --until 24.6 --every 0.5
 python tools/touch_check.py [drive|flow] [phone|tablet]   # fingers, natively: numbers and frames in snapshots/touch/
+python tools/voices.py [event] [seconds] [--shake]        # the other cars heard: passes, Doppler, sides (default 12, the densest)
 engine/target/release/flint.exe export web . --out captures/web ; python -m http.server 8765 -d captures/web
 node tools/web_touch.mjs "http://127.0.0.1:8765/?game=afterglow&perf=1" snapshots/web_touch phone   # fingers, in Chrome
 ```
@@ -225,10 +227,27 @@ in an `auto` scene while it holds it (steer, pedals, handbrake, boost).
   functions. on_update is one long function on purpose; helpers are pure.
   Ints and floats never mix (`i.to_float()`, `x.to_int()`).
 - One-shots are named by path here (`play_sound("audio/crash.ogg")`); the
-  bare stem works too since Flint #629. Loops are `audio_source` entities
-  that autoplay at volume 0, and audio.rhai only moves volume and pitch. That
-  is this game's choice: since Flint #2069 a source can be `autoplay = false`
-  and started with `play_audio` / `stop_audio`.
+  bare stem works too since Flint #629. Loops are `audio_source` entities at
+  volume 0, and audio.rhai only moves volume and pitch. The car's loops
+  autoplay; the two music loops are `autoplay = false` (build_scene.py's
+  `LOOPS`) and drive.rhai starts them (`play_audio` / `stop_audio`, Flint
+  #2069: see the pulse below). Flint pauses any loop at volume 0 and resumes
+  it where it stopped (#138), so a loop faded out waits; it does not run on.
+- **The other cars are heard** (#7): drive.rhai's traffic loop hangs a loop
+  on each car on the road (`play_sound_on`, `doppler: 1.0`, group and bus
+  `traffic`; `traffic.ogg` is tyres, `rival.ogg` an engine through the
+  player's gearbox) from the countdown's second frame to the run's end. The
+  countdown's first frame calls `reset_style_history()`: it is a cut (from
+  the attract camera, or onto a reloaded road), and the mixer only ignores a
+  move of over half the speed of sound in a frame, so it would otherwise
+  hear the ears' jump as motion (smoothed over about 0.25 s; not measured
+  here). A loop asked for before its sound has landed (the web's late
+  bundle) never starts, so one not playing after 0.5 s is asked for again.
+  A hidden car behind the camera is still moved (straight on
+  from tile 0) so its sound goes on past the ears. The bus is declared in
+  flint.toml; audio.rhai sets its level (`TRAFFIC_LEVEL` x the SFX setting).
+  A bump or crash with a car is played at the car (`event_placed`,
+  `event_x/y/z`). `tools/voices.py` measures it; `telemetry` scenes log `TV`.
 - **Hearing the mix** (Flint #2076): F3 has an Audio panel (the bus tree with
   each volume and level, every sound playing with who asked for it, one-shots
   refused or stolen, names that are no sound or bus), and a run that asked
@@ -274,9 +293,14 @@ in an `auto` scene while it holds it (steer, pedals, handbrake, boost).
     `kick` (low onsets) and `high` (bright onsets), measured from the OGGs
     by tools/gen_beat.py. Regenerate it whenever gen_audio.py changes the
     music, and read its check line (kicks found against kicks scored).
-  - drive.rhai's "pulse" block: `mus_t` counts `delta_time()` from the
-    scene's first frame, which is when the loops start; the title loop is
-    read under title / tour / brief, the drive loop otherwise. A hit is
+  - drive.rhai's "radio" and "pulse" blocks. The radio: the title loop is
+    on under title / tour / brief / settings, the drive loop otherwise; a
+    loop coming on starts from its top (`play_audio`) and the other fades
+    out (`stop_audio(id, 1.5)`), so every run's music starts with its
+    countdown, and RETRY or a restart carries on mid-song. The pulse reads
+    where the loop that is on is from the mixer (`audio_position`, Flint
+    #658: wrapped, paused with the loop) and holds still while it is -1
+    (not yet mixed). A hit is
     full at its sixteenth and falls away over the next two. Each tile reads
     the music as it was `d / WAVE_V` seconds ago, so a hit runs down the
     road away from the car: the grid takes it (`tile_grid` holds each
@@ -285,12 +309,17 @@ in an `auto` scene while it holds it (steer, pedals, handbrake, boost).
     takes `kick_now` / `high_now`: `sun_size`, `halo`, `glow_gain`,
     `stars`, bloom, and `echo` / `echo_phase` (rings leaving the sun on
     the beat, in styles/horizon.wgsl).
-  - It is two clocks agreeing, not one: the script clock against the sound
-    card's. `PULSE_LAG` is the trim. Flint now has a playback clock for a
-    script (`audio_position`, #658), not yet used here; it is the way to the
-    pulse on the web too. On the web the loops start when
-    the late bundle lands, which no script can see, so `pulse_ok` is false
-    there and the pulse stays off.
+  - One clock, the mixer's, then the trip to the ear: the picture shows the
+    music `audio_output_latency()` late where the platform says (the
+    browser), `PULSE_LAG` (30 ms, an estimate) where it is -1 (the desktop).
+    The web build pulses too: its late bundle no longer matters, since the
+    position is -1 until the loop is really playing. Under `--frame-step`
+    the mixer runs on the game clock (Flint #2067), so a stepped frame is
+    the same every run, and `--sound-out` gives the very mix the pulse read
+    (tools/pulse_film.py lays it under the frames). Before this the pulse
+    counted its own `delta_time()` from the scene's first frame while the
+    drive loop sat paused through the menus, so a played run's road ran
+    ahead of the music by the time spent on them (Kandinski #6).
   - **Films** (tools/pulse_film.py): under `--frame-step` the mix is on the
     game clock and `--sound-out` writes it (Flint #2067): WAV sample s is
     game time s / rate, and a sound started on a frame begins on its sample
@@ -298,8 +327,11 @@ in an `auto` scene while it holds it (steer, pedals, handbrake, boost).
     latency (-1), so the pulse still shows the music `PULSE_LAG` late, and
     the film lays the whole mix that late (read from drive.rhai): the
     pulse on its kick, every effect as late as a desktop hears it. `--lag 0`
-    once Flint reports 0 for a stepped mix. The game's mix peaks near
-    -0.9 dBFS on the hero; the tool turns a film down to its -1 dB ceiling.
+    once Flint reports 0 for a stepped mix. The tool turns a film down to
+    its -1 dB ceiling, and says when samples sit at full scale (the mixer
+    clamps at 1.0, so no gain mends them): the hero did at -0.9 dBFS, and
+    with the other cars' voices (#7) it has 8 clamped. Mend that in the
+    game's mix, not the film.
 - Wheel rotations are quaternions (`q_mul(q_y(steer), q_x(spin))`); euler
   order would roll the wheel about the wrong axis once it is steered.
 - hud.rhai owns pause: `on_draw_ui` is the only callback that runs while paused.

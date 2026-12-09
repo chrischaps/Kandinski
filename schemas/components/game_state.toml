@@ -76,6 +76,10 @@ crash = { type = "f32", default = 0.0, description = "Seconds left in a spin-out
 event = { type = "string", default = "", description = "The last thing that happened: checkpoint | stage | crash | spin | bump | near_miss | pass | drift | air | boost | go | count | finish | over | start | ui_move | ui_ok | ui_no" }
 event_time = { type = "f32", default = -100.0, description = "total_time() when `event` was set" }
 event_value = { type = "f32", default = 0.0, description = "Seconds added, bonus scored, drift banked; for crash and spin the drift score that was lost" }
+event_placed = { type = "bool", default = false, description = "The event (a bump or crash) was with another car, at event_x/y/z: audio.rhai plays it there" }
+event_x = { type = "f32", default = 0.0, description = "Where the other car was at a placed event, world x (the car is at the origin)" }
+event_y = { type = "f32", default = 0.0, description = "World y of a placed event" }
+event_z = { type = "f32", default = 0.0, description = "World z of a placed event (- is ahead)" }
 countdown = { type = "i32", default = 0, description = "3, 2, 1 then 0 = go" }
 near_count = { type = "i32", default = 0, description = "Close overtakes this run" }
 accent_r = { type = "f32", default = 1.0, description = "The stage's edge-line colour, for the HUD" }
