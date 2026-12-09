@@ -46,7 +46,6 @@ let s_open = false;           // Settings is open over the pause menu
 let s_was = false;            // Settings was showing last frame
 let s_reset_t = -10.0;        // when RESET PROGRESS was first pressed (a second press within 3 s erases)
 let s_erase = false;
-let on_web = false;
 let touch_mode = false;       // the last deliberate input was a finger (a mouse leaves it as it was)
 let tc_out = -1;              // the last set_touch_controls(): -1 not yet, 0 away, 1 out
 let TOUCH_MIN = 44.0;         // points: the least height of anything meant for a thumb
@@ -185,7 +184,6 @@ fn on_init() {
     THEMES = tour::theme_names();
     for e in EVENTS { medals.push(0); bests.push(-1.0); }
     set_touch_controls(false);          // the game opens on a menu
-    on_web = gpu_info().platform == "web";
 }
 
 fn on_draw_ui() {
@@ -312,7 +310,7 @@ fn on_draw_ui() {
         let helps = [
             "THE RADIO",
             "ENGINE, TYRES, WIND AND EVERY CHIME",
-            if on_web { "HOW STRONGLY THE WORLD MOVES WITH THE MUSIC     NOT ON THE WEB BUILD YET" } else if touch { "HOW STRONGLY THE WORLD MOVES WITH THE MUSIC" } else { "HOW STRONGLY THE WORLD MOVES WITH THE MUSIC     M STEPS IT WHILE YOU DRIVE" },
+            if touch { "HOW STRONGLY THE WORLD MOVES WITH THE MUSIC" } else { "HOW STRONGLY THE WORLD MOVES WITH THE MUSIC     M STEPS IT WHILE YOU DRIVE" },
             "COLOUR FRINGING, SCAN LINES AND GRAIN",
             "HOW HARD THE CAMERA IS THROWN BY A CRASH, A LANDING, THE SHOULDER",
             "HIGH: SMOOTH EDGES     MEDIUM: PLAIN EDGES     LOW: PLAIN EDGES, FEWER PIXELS, NO CONTACT SHADE",
@@ -386,7 +384,7 @@ fn on_draw_ui() {
                     draw_rect(bx, ym - 2.5 * u, bw * v, 5.0 * u, #{ color: [c[0], c[1], c[2], 0.95], rounding: 2.5 * u, layer: 13 });
                     draw_rect(bx + bw * v - 4.0 * u, ym - 10.0 * u, 8.0 * u, 20.0 * u, #{ color: [1.0, 1.0, 1.0, 1.0], rounding: 2.0 * u, layer: 14 });
                     let pct = (v * 100.0 + 0.5).to_int();
-                    let word = if i == 2 && on_web { "WEB: OFF" } else if pct == 0 { "OFF" } else { `${pct}%` };
+                    let word = if pct == 0 { "OFF" } else { `${pct}%` };
                     mtext(x0 + W - 18.0 * u, ym - fs * 0.45, word, fs * 0.8, "mono", c, 1.0, "right");
                 } else {
                     // a choice: sideways, Enter or a tap steps it
@@ -1051,7 +1049,7 @@ fn on_draw_ui() {
     seen_pulse = gs.pulse;
     let pa = ui_t - pulse_toast;
     if pa < 1.8 {
-        let word = if on_web { "NOT ON THE WEB YET" } else if gs.pulse <= 0.0 { "OFF" } else { `${(gs.pulse * 100.0 + 0.5).to_int()}%` };
+        let word = if gs.pulse <= 0.0 { "OFF" } else { `${(gs.pulse * 100.0 + 0.5).to_int()}%` };
         let fa = clamp(pa / 0.12, 0.0, 1.0) * clamp((1.8 - pa) / 0.4, 0.0, 1.0);
         neon_text(cx, sh * 0.33, `PULSE  ${word}`, 26.0 * u, "hud", 0.45, 0.95, 1.0, fa, "center", 3.0 * u);
     }

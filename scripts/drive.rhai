@@ -302,12 +302,16 @@ let id_tile = [];
 let tile_seg = [];
 
 // ── the pulse: the world moves with the music ──
-// The two music loops start with the scene and never stop (audio.rhai only
-// moves their volume), so the music's place is the time this script has
-// run. scripts/lib/beat.rhai (tools/gen_beat.py, measured from the OGGs)
-// says what each sixteenth holds. Flint has no playback clock to ask, so
-// this is two clocks agreeing, not one: PULSE_LAG is the trim between them.
-const PULSE_LAG = 0.03;      // s the picture waits for the sound card
+// The radio starts on cue ("the radio", by the pulse in on_update): the
+// title loop under the title and its menus, the drive loop from the
+// countdown, each from its top. The pulse asks the mixer where the loop it
+// hears is (audio_position: wrapped, and paused with the loop whenever the
+// engine pauses a loop at volume 0), and scripts/lib/beat.rhai
+// (tools/gen_beat.py, measured from the OGGs) says what each sixteenth
+// holds. The picture shows the music as it is heard: the mix reaches the
+// ear audio_output_latency() later where the platform says (the browser),
+// PULSE_LAG later where it doesn't (the desktop).
+const PULSE_LAG = 0.03;      // s from the mix to the speakers on the desktop: an estimate
 const WAVE_V = 170.0;        // m/s: how fast a hit's light runs down the road, away from the car
 const GRID_GAIN = 2.4;       // grid radiance added at the crest of a full kick
 // what the roadside shows of it: windows (tools/gen_models.py's tower
@@ -318,13 +322,12 @@ const PINE_TRIM = [0.3, 1.0, 0.85];
 const TRIM_GAIN = 1.1;
 let beat_drive = #{};
 let beat_title = #{};
-let mus_t = 0.0;             // seconds the loops have played
+let radio = "";              // the loop that is on: title | drive ("" before the first frame)
 let pulse_amt = 1.0;         // 0 off to 1 full: game_state.pulse, a setting hud.rhai owns
 let echo_s = 0.0;            // how much kick there has been lately: the sun's rings
 let tile_grid = [];          // each tile's grid colour before the pulse
 let palm_trim = [0.5, 0.1, 0.4];   // the palms' ring colour at rest (the theme's accent)
 let pulse_lit = false;       // the roadside is wearing pulse colours
-let pulse_ok = true;         // false on the web: its music starts when its late bundle lands, a moment no script can see
 let id_pool = [];
 let pool_size = [];
 let used_prev = [];
@@ -333,6 +336,8 @@ let id_traffic = [];
 let id_rival_body = [];
 let id_mount = [];
 let id_car = -1;
+let id_mdrive = -1;          // snd_music_drive: the radio's two loops, the pulse's clock
+let id_mtitle = -1;          // snd_music_title
 let id_body = -1;
 let id_wheel = [];
 let vis_x = [];
@@ -582,6 +587,8 @@ fn on_init() {
     towers_styled = has_component(id_pool[5][0], "ascii_style");
     id_car = get_entity("car");
     id_body = get_entity("car_body");
+    id_mdrive = get_entity("snd_music_drive");
+    id_mtitle = get_entity("snd_music_title");
     for n in ["wheel_fl", "wheel_fr", "wheel_rl", "wheel_rr"] { id_wheel.push(get_entity(n)); }
     // nothing here casts a shadow, and thin neon lines want every sample
     // (render quality is a setting: hud.rhai applies it)
@@ -614,7 +621,6 @@ fn on_init() {
     beat_drive = bt::drive();
     beat_title = bt::title();
     pulse_amt = get_field(me, "game_state", "pulse");
-    pulse_ok = gpu_info().platform != "web";
 
     // ---- the save: version 2, every key optional ------------------
     //   save_version, hi_score (arcade), endless_best, paint,
@@ -654,7 +660,6 @@ fn on_init() {
 }
 
 fn on_update() {
-    mus_t += delta_time();       // the loops play from the scene's first frame
     if !ready { return; }
     let me = self_entity();
     let dt = min(delta_time(), 0.05);
@@ -677,7 +682,7 @@ fn on_update() {
     if is_action_just_pressed("menu_left") { nav_x = -1; } else if is_action_just_pressed("menu_right") { nav_x = 1; }
     if is_action_just_pressed("menu_up") { nav_y = -1; } else if is_action_just_pressed("menu_down") { nav_y = 1; }
     // the settings (hud.rhai owns them: the Settings screen, the save, the M key)
-    let pulse_set = if pulse_ok { get_field(me, "game_state", "pulse") } else { 0.0 };
+    let pulse_set = get_field(me, "game_state", "pulse");
     if pulse_set <= 0.0 && pulse_amt > 0.0 {
         // switched off: every tile takes its own colour back
         for j in 0..NT { tile_seg[j] = -1; }
@@ -1389,15 +1394,32 @@ fn on_update() {
     let py = yb + 0.5 * f * ((yc - ya) + f * ((2.0 * ya - 5.0 * yb + 4.0 * yc - yd) + f * (3.0 * (yb - yc) + yd - ya)));
     let slope0 = 0.5 * ((yc - ya) + f * (2.0 * (2.0 * ya - 5.0 * yb + 4.0 * yc - yd) + 3.0 * f * (3.0 * (yb - yc) + yd - ya))) / SEG;
 
+    // ═══ the radio ══════════════════════════════════════════════
+    // The title loop plays under the title and its menus, the drive loop from
+    // the countdown to the results. A loop coming on starts from its top and
+    // the other fades out, so a run's music starts with its countdown. RETRY
+    // and a restart carry on mid-song: the drive loop is on already.
+    // audio.rhai moves the volumes; the starts are here because the pulse's
+    // clock starts where its loop does.
+    let p_title = mode == "title" || mode == "tour" || mode == "brief" || mode == "settings";
+    let want_radio = if p_title { "title" } else { "drive" };
+    if want_radio != radio {
+        radio = want_radio;
+        if p_title { play_audio(id_mtitle); stop_audio(id_mdrive, 1.5); }
+        else { play_audio(id_mdrive); stop_audio(id_mtitle, 1.5); }
+    }
+
     // ═══ the pulse ══════════════════════════════════════════════
     // where the music is, and what this sixteenth and the two before it
-    // hold: a hit is full at its start and dies away over the next few
-    let p_title = mode == "title" || mode == "tour" || mode == "brief" || mode == "settings";
+    // hold: a hit is full at its start and dies away over the next few.
+    // Until the loop has been mixed (-1) the world holds still.
     let p_stp = if p_title { beat_title.step } else { beat_drive.step };
     let p_n = if p_title { beat_title.n } else { beat_drive.n };
     let p_kick = if p_title { beat_title.kick } else { beat_drive.kick };
     let p_high = if p_title { beat_title.high } else { beat_drive.high };
-    let p_mt = mus_t - PULSE_LAG;
+    let p_pos = audio_position(if p_title { id_mtitle } else { id_mdrive });
+    let p_lat = audio_output_latency();
+    let p_mt = p_pos - (if p_lat >= 0.0 { p_lat } else { PULSE_LAG });
     let p_sf = p_mt / p_stp + p_n.to_float() * 8.0;
     let p_si = floor(p_sf).to_int();
     let p_fr = p_sf - p_si.to_float();
@@ -1409,7 +1431,8 @@ fn on_update() {
         kick_now = max(kick_now, p_kick[i].to_float() * fall);
         high_now = max(high_now, p_high[i].to_float() * fall);
     }
-    kick_now *= pulse_amt / 9.0; high_now *= pulse_amt / 9.0;
+    let p_live = if p_pos >= 0.0 { pulse_amt / 9.0 } else { 0.0 };   // still until the loop is mixed
+    kick_now *= p_live; high_now *= p_live;
     echo_s += (kick_now - echo_s) * ease(if kick_now > echo_s { 14.0 } else { 0.6 }, dt);
 
     // ═══ lay the road ═══════════════════════════════════════════
@@ -1475,7 +1498,7 @@ fn on_update() {
             let f1 = 1.0 / (1.0 + 1.1 * x1 + 0.6 * x1 * x1);
             let f2 = 1.0 / (1.0 + 1.1 * x2 + 0.6 * x2 * x2);
             let i0 = si % p_n; let i1 = (si - 1) % p_n; let i2 = (si - 2) % p_n;
-            let far = pulse_amt / 9.0 * (1.0 - 0.45 * min(d / 450.0, 1.0));
+            let far = p_live * (1.0 - 0.45 * min(d / 450.0, 1.0));
             w = max(p_kick[i0].to_float() * f0, max(p_kick[i1].to_float() * f1, p_kick[i2].to_float() * f2)) * far;
             wh = max(p_high[i0].to_float() * f0, max(p_high[i1].to_float() * f1, p_high[i2].to_float() * f2)) * far;
             let m = 1.0 + GRID_GAIN * w;

@@ -113,7 +113,7 @@ source = "hud.rhai"
 [entities.audio.script]
 source = "audio.rhai"
 
-# ── Audio loops: autoplay at volume 0, scripts/audio.rhai fades them ──
+# ── Audio loops at volume 0: scripts/audio.rhai fades them, drive.rhai cues the music ──
 [entities.snd_engine_low]
 [entities.snd_engine_low.audio_source]
 file = "audio/engine_low.ogg"
@@ -163,7 +163,7 @@ bus = "sfx"
 [entities.snd_music_drive.audio_source]
 file = "audio/music_drive.ogg"
 loop = true
-autoplay = true
+autoplay = false
 spatial = false
 volume = 0.0
 bus = "music"
@@ -172,7 +172,7 @@ bus = "music"
 [entities.snd_music_title.audio_source]
 file = "audio/music_title.ogg"
 loop = true
-autoplay = true
+autoplay = false
 spatial = false
 volume = 0.0
 bus = "music"
