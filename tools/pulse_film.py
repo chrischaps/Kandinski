@@ -2,13 +2,14 @@
 
     python tools/pulse_film.py <out.mp4> <stage 0-4> <from s> <seconds> [pulse=1.0] [key=value ...]
 
-The game is stepped at 1/60 s (`--frame-step`), so the script's music clock
-is exactly the game time, and a frame is written every 1/30 s. ffmpeg then
-lays audio/music_drive.ogg under the frames from the same game time, held
-back by drive.rhai's PULSE_LAG (the picture waits that long for a sound
-card). Picture and sound are in step by construction here; in the running
-game they are two clocks (see CLAUDE.md, "The pulse"). No engine, tyres or
-effects are in the sound: only the music.
+The game is stepped at 1/60 s (`--frame-step`) and a frame is written every
+1/30 s. A stepped run mixes its sound on the game clock (Flint #2067) and
+`--sound-out` writes that mix, so the sound under the film is the game's
+own: the radio from the frame drive.rhai started it, the same mixer
+position the pulse read. ffmpeg lays it under the frames from the same game
+time, held back by drive.rhai's PULSE_LAG (the picture shows the music that
+late, for the sound card it would have on the desktop). The effects bus is
+at 0: only the music.
 
 Frames go to snapshots/pulse/film_<name>/ and are removed after the encode.
 """
@@ -22,8 +23,7 @@ import build_scene  # noqa: E402
 from capture import parse  # noqa: E402
 
 ROOT = os.path.normpath(os.path.join(os.path.dirname(__file__), ".."))
-PULSE_LAG = 0.03
-LOOP = 6272000 / 44100.0     # music_drive's length, s
+PULSE_LAG = 0.03             # drive.rhai's, on the desktop
 
 
 def film(out, stage, t0, secs, kw):
@@ -32,6 +32,7 @@ def film(out, stage, t0, secs, kw):
     shutil.rmtree(frames, ignore_errors=True)
     os.makedirs(frames)
     scene = os.path.join(ROOT, "scenes", f"_film_{name}.scene.toml")
+    wav = os.path.join(frames, "sound.wav")
     with open(scene, "w", newline="\n", encoding="utf-8") as f:
         f.write(build_scene.build(autopilot=True, start_stage=stage, start_speed=70.0, **kw))
     cmd = [os.path.join(ROOT, "engine", "target", "release", "flint-player.exe"), scene,
@@ -39,7 +40,7 @@ def film(out, stage, t0, secs, kw):
            "--pixels-per-point", "1", "--frame-step", repr(1.0 / 60.0),
            "--screenshot", os.path.join(frames, "f.png"), "--screenshot-at", repr(t0),
            "--screenshot-every", repr(1.0 / 30.0), "--exit-after", repr(t0 + secs + 0.05),
-           "--music-volume", "0", "--sfx-volume", "0"]
+           "--sound-out", wav, "--sfx-volume", "0"]
     p = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, encoding="utf-8", errors="replace",
                        env=dict(os.environ, RUST_LOG="warn,script=info"))
     os.remove(scene)
@@ -49,10 +50,10 @@ def film(out, stage, t0, secs, kw):
     n = len([f for f in os.listdir(frames) if f.endswith(".png")])
     first = sorted(os.listdir(frames))[0]
     start = int(first.split("_")[1].split(".")[0])
-    a0 = (t0 - PULSE_LAG) % LOOP
+    a0 = t0 - PULSE_LAG
     subprocess.run(["ffmpeg", "-v", "error", "-y", "-framerate", "30", "-start_number", str(start),
                     "-i", os.path.join(frames, "f_%04d.png"),
-                    "-stream_loop", "-1", "-ss", repr(a0), "-i", os.path.join(ROOT, "audio", "music_drive.ogg"),
+                    "-ss", repr(a0), "-i", wav,
                     "-t", repr(n / 30.0), "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "21", "-preset", "slow",
                     "-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart", out], check=True)
     shutil.rmtree(frames, ignore_errors=True)
