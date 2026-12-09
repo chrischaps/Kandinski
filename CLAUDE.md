@@ -30,6 +30,8 @@ tools/        generators, shot.sh (one deterministic frame), sheet.py (contact s
               gen_beat.py (measures the shipped music OGGs into scripts/lib/beat.rhai; run after gen_audio.py changes the music)
               telemetry.py (scripted handling manoeuvres: numbers + plots in snapshots/handling/)
               capture.py (one frame of a scratch scene variant + timed inputs)
+              pulse_film.py (a film of a stage with the game's own mix: --sound-out, peak, --twice)
+              film_sync.py (a flash and a beep on one frame, found again in the frames and the WAV)
               tour_check.py (every event driven by the autopilot: the regression test, and --calibrate)
               menu_flow.py (a scripted path through the menus, with frames and the save it leaves)
               touch_check.py (scripted fingers on phone- and tablet-shaped windows: handling numbers + a taps-only menu path)
@@ -59,6 +61,7 @@ python tools/telemetry.py stages      # the autopilot through each stage and the
 python tools/tour_check.py            # all 15 events at autopilot skill 0.80 and 1.00, by the rules: table + pass/fail
 python tools/tour_check.py --calibrate [n ...]   # re-measure and rewrite scripts/lib/tour_cal.rhai (then check)
 python tools/capture.py x.png 9 autopilot=True start_event=8 start_stage=0 start_speed=70   # a frame inside an event's section
+python tools/pulse_film.py x.mp4 0 34 26.1 --twice   # the chaps.dev hero: stage 1 from 34 s, with the game's sound
 python tools/menu_flow.py first --save clean --inputs snapshots/tour/flow_first.txt --until 24.6 --every 0.5
 python tools/touch_check.py [drive|flow] [phone|tablet]   # fingers, natively: numbers and frames in snapshots/touch/
 engine/target/release/flint.exe export web . --out captures/web ; python -m http.server 8765 -d captures/web
@@ -287,9 +290,16 @@ in an `auto` scene while it holds it (steer, pedals, handbrake, boost).
     script (`audio_position`, #658), not yet used here; it is the way to the
     pulse on the web too. On the web the loops start when
     the late bundle lands, which no script can see, so `pulse_ok` is false
-    there and the pulse stays off. Under `--frame-step` the script clock is
-    exact, so a capture muxed with the OGG from t = 0 is in step by
-    construction (that is how the presentation's film was made).
+    there and the pulse stays off.
+  - **Films** (tools/pulse_film.py): under `--frame-step` the mix is on the
+    game clock and `--sound-out` writes it (Flint #2067): WAV sample s is
+    game time s / rate, and a sound started on a frame begins on its sample
+    (tools/film_sync.py: 0.00 ms). Flint gives a stepped mix no output
+    latency (-1), so the pulse still shows the music `PULSE_LAG` late, and
+    the film lays the whole mix that late (read from drive.rhai): the
+    pulse on its kick, every effect as late as a desktop hears it. `--lag 0`
+    once Flint reports 0 for a stepped mix. The game's mix peaks near
+    -0.9 dBFS on the hero; the tool turns a film down to its -1 dB ceiling.
 - Wheel rotations are quaternions (`q_mul(q_y(steer), q_x(spin))`); euler
   order would roll the wheel about the wrong axis once it is steered.
 - hud.rhai owns pause: `on_draw_ui` is the only callback that runs while paused.
