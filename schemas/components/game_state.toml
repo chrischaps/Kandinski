@@ -65,6 +65,10 @@ air_time = { type = "f32", default = 0.0, description = "Seconds off the ground 
 air_total = { type = "f32", default = 0.0, description = "Seconds of air this run (scoring hook)" }
 time_left = { type = "f32", default = 0.0 }
 score = { type = "f32", default = 0.0 }
+score_shown = { type = "f32", default = 0.0, description = "The count: the score as the HUD prints it, climbing to `score` while a bonus pours in" }
+roll_pot = { type = "f32", default = 0.0, description = "The count: bonus points earned and not yet counted into `score_shown`" }
+roll_base = { type = "f32", default = 0.0, description = "The count: thousands of points a second the road itself is paying (about 1 flat out, 0 when not driving)" }
+roll_bonus = { type = "f32", default = 0.0, description = "The count: points a second leaving the pot for the readout; 0 when no bonus is pouring" }
 hi_score = { type = "f32", default = 0.0 }
 stage = { type = "i32", default = 0 }
 stage_name = { type = "string", default = "" }

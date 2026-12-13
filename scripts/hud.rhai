@@ -31,7 +31,8 @@ let msg_t = -100.0;
 let msg_kind = "";
 let flash_t = -100.0;
 let ui_t = 0.0;
-let p_sel = 0;                // pause menu cursor
+let roll_heat = 0.0;          // the count: 0-1, how hard a bonus is pouring into the readout (smoothed)
+let p_sel = 0;               // pause menu cursor
 // the settings (this script owns them; see "settings" in on_draw_ui)
 let s_loaded = false;
 let s_music = 1.0;            // 0-1: music volume
@@ -690,6 +691,17 @@ fn on_draw_ui() {
     // ── top row: the event's readout, the clock, the section ────
     let top = 22.0 * u;
     let playing = mode == "drive" || mode == "countdown";
+    // the count (drive.rhai): a bonus pours into the readout rather than
+    // landing in it. While it does the figures warm to gold and stand a
+    // little taller, by how fast it is pouring: the same measure audio.rhai
+    // plays its coins from, so the eye and the ear are told one thing.
+    let pour = gs.roll_bonus;
+    let heat_t = pour / (pour + 2500.0);
+    if !paused { roll_heat += (heat_t - roll_heat) * (if heat_t > roll_heat { 0.30 } else { 0.10 }); }
+    let pot = gs.roll_pot;
+    let warm = sqrt(roll_heat);                         // a small bonus still shows
+    let wr = 1.0; let wg = 0.95 - 0.15 * warm; let wb = 0.85 - 0.80 * warm;     // the readout's cream, toward gold
+    let swell = 1.0 + 0.10 * roll_heat;
     if ty == "race" {
         label(34.0 * u, top, "POSITION", 14.0 * u, ar, ag, ab, 0.95, "left");
         let n_cars = E.rivals.len() + 1;
@@ -706,7 +718,9 @@ fn on_draw_ui() {
     } else if ty == "drift" || ty == "rush" {
         let v = if ty == "drift" { gs.drift_total } else { gs.near_count.to_float() };
         label(34.0 * u, top, if ty == "drift" { "DRIFT POINTS" } else { "CLOSE PASSES" }, 14.0 * u, ar, ag, ab, 0.95, "left");
-        glow_text(34.0 * u, top + 18.0 * u, if ty == "drift" { pad_int(v.to_int(), 6) } else { pad_int(v.to_int(), 2) }, 34.0 * u, "hud", 1.0, 0.95, 0.85, 1.0, "left", 1.5 * u);
+        // a banked drift is counted in with the score's pot (it is the same points); the targets below read the true total
+        let v_shown = if ty == "drift" { v - min(pot, gs.drift_banked) } else { v };
+        glow_text(34.0 * u, top + 18.0 * u, if ty == "drift" { pad_int(v_shown.to_int(), 6) } else { pad_int(v.to_int(), 2) }, 34.0 * u * swell, "hud", wr, wg, wb, 1.0, "left", 1.5 * u);
         let nt = next_target(E, v);
         let have_m = 0;
         for k in 0..3 { if v >= E.targets[k] { have_m = k + 1; } }
@@ -727,7 +741,31 @@ fn on_draw_ui() {
         }
     } else {
         label(34.0 * u, top, "SCORE", 14.0 * u, ar, ag, ab, 0.95, "left");
-        glow_text(34.0 * u, top + 18.0 * u, pad_int(gs.score.to_int(), 8), 30.0 * u, "hud", 1.0, 0.95, 0.85, 1.0, "left", 1.5 * u);
+        let s_txt = pad_int(gs.score_shown.to_int(), 8);
+        let s_size = 30.0 * u * swell;
+        glow_text(34.0 * u, top + 18.0 * u - (s_size - 30.0 * u) * 0.5, s_txt, s_size, "hud", wr, wg, wb, 1.0, "left", 1.5 * u);
+        // the pour meter, in the tachometer's hand: a few pips in the stage's
+        // colour for what the road is paying at this speed, gold over them
+        // while a bonus pours, the last two white hot
+        let pips = 10;
+        let lit = clamp(gs.roll_base, 0.0, 1.3) * 2.4 + roll_heat * 8.6;
+        let mx0 = 34.0 * u + 76.0 * u; let mw = 9.0 * u; let my0 = top + 4.0 * u; let mh = 7.0 * u;
+        for i in 0..pips {
+            let x = mx0 + i.to_float() * mw;
+            let on = clamp(lit - i.to_float(), 0.0, 1.0);
+            let hot = i >= pips - 2;
+            let gold = i >= 3;
+            let r = if hot { 1.0 } else if gold { 1.0 } else { ar };
+            let g = if hot { 0.97 } else if gold { 0.84 } else { ag };
+            let b = if hot { 0.85 } else if gold { 0.30 } else { ab };
+            draw_polygon([[x + 2.0 * u, my0], [x + mw - 2.0 * u, my0], [x + mw - 4.0 * u, my0 + mh], [x, my0 + mh]], r, g, b, 0.13 + 0.82 * on, 4);
+        }
+        // what is still to be counted, running down as the score runs up
+        if pot >= 1.0 {
+            let sw_txt = measure_text(s_txt, s_size, #{ font: "hud", spacing: 1.5 * u }).width;
+            draw_text(34.0 * u + sw_txt + 12.0 * u, top + 33.0 * u, `+${pot.to_int()}`, 14.0 * u,
+                #{ font: "mono", color: [1.0, 0.84, 0.3, clamp(pot / 120.0, 0.0, 1.0) * 0.95], layer: 6, shadow: [0.0, 1.0, 0.0, 0.0, 0.0, 0.6] });
+        }
         if kind == "arcade" {
             draw_text(34.0 * u, top + 56.0 * u, `BEST ${pad_int(gs.hi_score.to_int(), 8)}`, 13.0 * u,
                 #{ font: "mono", color: [0.7, 0.75, 0.95, 0.7], layer: 6 });
@@ -979,7 +1017,7 @@ fn on_draw_ui() {
             ["AIR", `${(gs.air_total * 10.0).to_int().to_float() / 10.0} S`],
             ["SLIPSTREAM", `${(gs.draft_time * 10.0).to_int().to_float() / 10.0} S`],
             ["CRASHES", `${gs.crashes}`],
-            ["SCORE", pad_int(gs.score.to_int(), 8)],
+            ["SCORE", pad_int(gs.score_shown.to_int(), 8)],          // the clock's seconds are counted in here too
         ];
         for k in 0..stats.len() {
             let yy = y + 104.0 * u + k.to_float() * 31.0 * u;

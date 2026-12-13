@@ -152,6 +152,10 @@ let pos = 0.0;
 let time_left = 0.0;
 let score = 0.0;
 let hi_score = 0.0;
+let roll_pot = 0.0;          // the count: bonus points earned and not yet counted into the readout
+let roll_seen = 0.0;         // ...and the score as the count last saw it
+let POUR_K = 2.2;            // a bonus pours in at this share of what is left a second,
+let POUR_MIN = 300.0;        // and never slower than this many points a second, so it ends cleanly
 let stage = 0;
 let count_n = 4;
 let near_count = 0;
@@ -672,6 +676,7 @@ fn on_update() {
     let ev = "";
     let ev_val = 0.0;
     let ev_at = [];              // where a bump or crash with another car was: audio.rhai plays it there
+    let road_pts = 0.0;          // what the road itself paid this frame (the rest of a rise in `score` is a bonus)
     let end_why = "";            // goal | time | crash | late: the run ended this frame
 
     // ═══ mode ═══════════════════════════════════════════════════
@@ -1284,7 +1289,7 @@ fn on_update() {
             }
         }
         if ev == "spin" { ev_val = lost; }
-        if driving { score += speed * dt * (1.0 + sp1) * 6.0; }
+        if driving { road_pts = speed * dt * (1.0 + sp1) * 6.0; score += road_pts; }
     }
     if gear != was_gear && mode != "countdown" {
         set_field(me, "game_state", "shifted", now);
@@ -2029,7 +2034,30 @@ fn on_update() {
         }
     }
 
+    // ═══ the count ══════════════════════════════════════════════
+    // The readout never jumps. What the road pays by the metre goes straight
+    // in; a bonus (a close pass, a drift banked, air, the clock's seconds at
+    // the goal) waits in a pot and is counted in over about a second, the
+    // quicker the more is owed. `score` itself is untouched: medals, bests
+    // and the save never see the pot. hud.rhai shows the count and
+    // audio.rhai plays it, from `roll_base` (the road's own rate, 1 = flat
+    // out) and `roll_bonus` (points a second leaving the pot).
+    let gained = score - roll_seen;
+    roll_seen = score;
+    let roll_out = 0.0;
+    if gained < 0.0 { roll_pot = 0.0; }                 // a new run
+    else {
+        if gained - road_pts > 0.5 { roll_pot += gained - road_pts; }
+        roll_out = min(roll_pot, (roll_pot * POUR_K + POUR_MIN) * dt);
+        roll_pot -= roll_out;
+    }
+    let roll_dt = max(dt, 0.001);
+
     // ═══ publish ════════════════════════════════════════════════
+    set_field(me, "game_state", "score_shown", score - roll_pot);
+    set_field(me, "game_state", "roll_pot", roll_pot);
+    set_field(me, "game_state", "roll_base", road_pts / roll_dt * 0.001);
+    set_field(me, "game_state", "roll_bonus", roll_out / roll_dt);
     set_field(me, "game_state", "mode", mode);
     set_field(me, "game_state", "mode_time", mode_t);
     set_field(me, "game_state", "speed", speed);

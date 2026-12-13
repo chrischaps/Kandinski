@@ -159,6 +159,15 @@ spatial = false
 volume = 0.0
 bus = "sfx"
 
+[entities.snd_roll]
+[entities.snd_roll.audio_source]
+file = "audio/roll.ogg"
+loop = true
+autoplay = true
+spatial = false
+volume = 0.0
+bus = "sfx"
+
 [entities.snd_music_drive]
 [entities.snd_music_drive.audio_source]
 file = "audio/music_drive.ogg"
