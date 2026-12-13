@@ -225,7 +225,12 @@ in an `auto` scene while it holds it (steer, pedals, handbrake, boost).
   (`both_sides` in gen_models.py; Flint draws both faces since #623).
 - Rhai: top-level `let` state is visible in callbacks, NOT in helper
   functions. on_update is one long function on purpose; helpers are pure.
-  Ints and floats never mix (`i.to_float()`, `x.to_int()`).
+  Ints and floats never mix (`i.to_float()`, `x.to_int()`). A second
+  top-level `let` of a name already taken silently replaces the first, and
+  `flint script check` says nothing: drive.rhai has hundreds of them, so
+  before adding one run `grep -oE "^let \w+" scripts/drive.rhai | sort |
+  uniq -d` (the count's pour rate once took `ROLL_K`, the body roll's, and
+  the camera snapped 4 deg of roll at every change of direction).
 - One-shots are named by path here (`play_sound("audio/crash.ogg")`); the
   bare stem works too since Flint #629. Loops are `audio_source` entities at
   volume 0, and audio.rhai only moves volume and pitch. The car's loops
@@ -336,8 +341,8 @@ in an `auto` scene while it holds it (steer, pedals, handbrake, boost).
   - drive.rhai's "the count" block, just before publish: what the road
     pays by the metre goes straight into the readout; any other rise in
     `score` (a close pass, a drift banked, air, the clock's seconds at the
-    goal) waits in `roll_pot` and is counted in at `ROLL_K` of what is left
-    a second, never slower than `ROLL_MIN`. `score` itself is untouched
+    goal) waits in `roll_pot` and is counted in at `POUR_K` of what is left
+    a second, never slower than `POUR_MIN`. `score` itself is untouched
     (medals, bests, the save and tour_check never see the pot). Published:
     `score_shown`, `roll_pot`, `roll_base` (the road's rate, 1 = flat out),
     `roll_bonus` (points a second leaving the pot). A new `score +=`

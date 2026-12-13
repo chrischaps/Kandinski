@@ -154,8 +154,8 @@ let score = 0.0;
 let hi_score = 0.0;
 let roll_pot = 0.0;          // the count: bonus points earned and not yet counted into the readout
 let roll_seen = 0.0;         // ...and the score as the count last saw it
-let ROLL_K = 2.2;            // a bonus pours in at this share of what is left a second,
-let ROLL_MIN = 300.0;        // and never slower than this many points a second, so it ends cleanly
+let POUR_K = 2.2;            // a bonus pours in at this share of what is left a second,
+let POUR_MIN = 300.0;        // and never slower than this many points a second, so it ends cleanly
 let stage = 0;
 let count_n = 4;
 let near_count = 0;
@@ -2048,7 +2048,7 @@ fn on_update() {
     if gained < 0.0 { roll_pot = 0.0; }                 // a new run
     else {
         if gained - road_pts > 0.5 { roll_pot += gained - road_pts; }
-        roll_out = min(roll_pot, (roll_pot * ROLL_K + ROLL_MIN) * dt);
+        roll_out = min(roll_pot, (roll_pot * POUR_K + POUR_MIN) * dt);
         roll_pot -= roll_out;
     }
     let roll_dt = max(dt, 0.001);
