@@ -161,6 +161,7 @@ source = "audio.rhai"
 LOOPS = [("snd_engine_low", "engine_low", "sfx", True), ("snd_engine_high", "engine_high", "sfx", True),
          ("snd_wind", "wind", "sfx", True), ("snd_skid", "skid", "sfx", True),
          ("snd_offroad", "offroad", "sfx", True),
+         ("snd_roll", "roll", "sfx", True),
          ("snd_music_drive", "music_drive", "music", False), ("snd_music_title", "music_title", "music", False)]
 
 

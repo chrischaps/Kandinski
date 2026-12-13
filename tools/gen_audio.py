@@ -20,8 +20,8 @@ too. Sample N continues into sample 0 as smoothly as any two neighbours.
 
 Loop OGGs are also cut to decode to exactly the loop's length even in a
 decoder that ignores Vorbis end trimming, which Flint's does (see encode_loop).
-Loop lengths in samples: engines and rival 141120, wind 264576, skid, offroad
-and traffic 88192, music_drive 6272000, music_title 2352000. The non-music loops are rotated to
+Loop lengths in samples: engines and rival 141120, wind 264576, skid, offroad,
+traffic and roll 88192, music_drive 6272000, music_title 2352000. The non-music loops are rotated to
 start wherever in their cycle the cut works; they have no beginning anyway.
 
 Engine loops (mono, 141120 samples = 3.2 s exactly):
@@ -33,6 +33,10 @@ The other cars (mono, hung on each car by scripts/drive.rhai with Doppler):
     rival.ogg     a rival's engine, firing fundamental 110 Hz (352 firings, a six)
     traffic.ogg   a road car at 35 m/s: tyre roar, a tread whine near 890 Hz
                   (51 blocks a turn, 35 turns), a muffled four at 80 Hz
+
+The count (scripts/audio.rhai, the score rolling up):
+    roll.ogg      (loop, mono) the counter's drum: 48 detents, 24 Hz at pitch 1
+    coin_a/b/c    (one-shots) a coin landing in a tray, lowest mode D7
 
 music_drive.ogg (stereo): D minor, 108 BPM, 4/4, 64 bars.
     24500 samples per beat (0.555556 s), 98000 per bar (2.222222 s),
@@ -1564,6 +1568,94 @@ def gen_near_miss():
 
 
 # --------------------------------------------------------------------------
+# the count: points rolling into the score (scripts/audio.rhai, "the count")
+# --------------------------------------------------------------------------
+def gen_roll():
+    """The score counter's drum turning over: a purr under everything, felt
+    more than heard. 48 detents in the loop (24 Hz at pitch 1; audio.rhai
+    plays it between 0.8 and 1.5, so they come faster the more is pouring),
+    each a low thump and a felted tick, on a bed of sub rumble. The thumps
+    are below the engine's fundamental at speed; the ticks are what a small
+    speaker has of it."""
+    N = 88192                  # 2 s less 8 samples, as skid and offroad
+    rs = rng(909)
+    n_det = 48
+    step = N / n_det
+    imp = np.zeros(N)
+    imp_t = np.zeros(N)
+    for k in range(n_det):
+        at = int((k + 0.07 * rs.uniform(-1.0, 1.0)) * step) % N      # a worn spindle: nearly even
+        g = (1.0 if k % 2 == 0 else 0.72) * rs.uniform(0.85, 1.0)   # and every other detent the stronger
+        imp[at] += g
+        imp_t[(at + int(0.004 * SR)) % N] += g * rs.uniform(0.6, 1.0)
+    kt = np.arange(int(0.12 * SR)) / SR
+    thump = np.sin(TAU * (56.0 * kt + 1.0 * (1.0 - np.exp(-kt / 0.012)))) * np.exp(-kt / 0.026)
+    thump2 = np.sin(TAU * (93.0 * kt + 0.8 * (1.0 - np.exp(-kt / 0.008)))) * np.exp(-kt / 0.015)
+    low = cconv(imp, thump) + 0.55 * cconv(imp, thump2)
+    tk = fftfilt(rs.standard_normal(kt.size), lambda f: H_hp(f, 260.0, 2) * H_lp(f, 1150.0, 2), False) * np.exp(-kt / 0.0045)
+    tick = cconv(imp_t, tk)
+    bed = fftfilt(rs.standard_normal(N), lambda f: H_hp(f, 32.0, 2) * H_lp(f, 115.0, 2))
+    bed = bed / rms(bed) * (1.0 + 0.35 * periodic_noise(N, rs, 9, 2))
+    y = low / rms(low) + 0.45 * bed + 0.42 * tick / rms(tick)
+    y = np.tanh(0.6 * y) / 0.6
+    y = fftfilt(y, lambda f: H_hp(f, 28.0, 2) * H_lp(f, 2400.0, 2))
+    y *= undb(-13.0) / rms(y)      # hotter than the other loops: it plays under a bass line and a kick
+    if peak(y) > undb(-3.0):
+        y *= undb(-3.0) / peak(y)
+    return y
+
+
+# a coin is a thin free disc: its modes are not harmonics. (ratio to the
+# lowest, level, decay s); the pair near 4 beats, which is the shimmer
+COIN_MODES = [(1.0, 1.0, 0.070), (1.73, 0.50, 0.050), (2.33, 0.62, 0.042), (3.91, 0.30, 0.026),
+              (4.11, 0.26, 0.024), (6.30, 0.09, 0.014)]
+
+
+def coin_ring(f0, n, rs):
+    t = np.arange(n) / SR
+    y = np.zeros(n)
+    for ratio, a, tau in COIN_MODES:
+        f = f0 * ratio * (1.0 + rs.uniform(-0.004, 0.004))
+        if f < 17000.0:
+            y += a * rs.uniform(0.8, 1.0) * np.sin(TAU * f * t + rs.uniform(0.0, TAU)) * np.exp(-t / tau)
+    return y * np.minimum(t / 0.0004, 1.0)
+
+
+def coin(seed, other=1.122, tray=0.22, bounces=()):
+    """One coin landing on another in a metal tray. The lowest mode is D7, so
+    audio.rhai's pitch steps stay in the music's key. `other` is the coin it
+    lands on (a little higher, quieter: two discs ringing is a clink, one is a
+    ting); `tray` the dull knock under it; `bounces` (delay s, gain, pitch)."""
+    n = int(0.30 * SR)
+    t = np.arange(n) / SR
+    rs = rng(seed)
+    f0 = float(mtof(98))                                              # D7, 2349 Hz
+    y = np.zeros(n)
+    for at, g, p in ((0.0, 1.0, 1.0),) + tuple(bounces):
+        s = int(at * SR)
+        m = n - s
+        tt = t[:m]
+        hit = coin_ring(f0 * p, m, rs) + 0.5 * coin_ring(f0 * p * other, m, rs)
+        snap = fftfilt(rs.standard_normal(m), lambda f: H_hp(f, 3200.0, 2), False) * np.exp(-tt / 0.0011)
+        knock = (np.sin(TAU * 1180.0 * tt) * np.exp(-tt / 0.008) + 0.7 * np.sin(TAU * 760.0 * tt) * np.exp(-tt / 0.011)) \
+            * np.minimum(tt / 0.0005, 1.0)
+        y[s:] += g * (hit / peak(hit) + 0.35 * snap / peak(snap) + tray * knock)
+    return oneshot(y, 0.0003, 0.06)
+
+
+def gen_coin_a():
+    return coin(611)
+
+
+def gen_coin_b():
+    return coin(612, other=1.189, tray=0.14)                          # on a smaller coin, further from the tray
+
+
+def gen_coin_c():
+    return coin(613, tray=0.26, bounces=((0.047, 0.42, 1.06), (0.081, 0.18, 1.10)))   # and it chatters before it lies flat
+
+
+# --------------------------------------------------------------------------
 # registry
 # --------------------------------------------------------------------------
 # name: (generator, kind, vorbis quality)
@@ -1575,6 +1667,7 @@ SOUNDS = {
     "offroad": (gen_offroad, "loop", 6),
     "rival": (gen_rival, "loop", 6),
     "traffic": (gen_traffic, "loop", 6),
+    "roll": (gen_roll, "loop", 6),
     "music_drive": (gen_music_drive, "loop", 6),
     "music_title": (gen_music_title, "loop", 6),
     "count_beep": (gen_count_beep, "shot", 6),
@@ -1590,6 +1683,9 @@ SOUNDS = {
     "tick": (gen_tick, "shot", 6),
     "ui_select": (gen_ui_select, "shot", 6),
     "near_miss": (gen_near_miss, "shot", 6),
+    "coin_a": (gen_coin_a, "shot", 7),
+    "coin_b": (gen_coin_b, "shot", 7),
+    "coin_c": (gen_coin_c, "shot", 7),
 }
 SPECTROGRAMS = {"music_drive": "s=1800x720:legend=1:scale=log", "music_title": "s=1800x600:legend=1:scale=log",
                 "engine_low": "s=1200x600:legend=1:scale=log:stop=2500",

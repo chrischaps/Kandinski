@@ -198,7 +198,7 @@ in an `auto` scene while it holds it (steer, pedals, handbrake, boost).
 - **Boost / scoring hooks** are published in `game_state` (schema has every
   field): `boost`, `drift_score` / `drift_banked` / `drift_total`, `air_time`
   / `air_total`, `draft` / `draft_time`, `near_count`; events `drift`, `air`,
-  `spin`, `boost`.
+  `spin`, `boost`. How the score is shown and heard: "The count", below.
 - **The autopilot** (the attract loop, `auto_s*`, `ev_*`, `ap_assist`) is three steps in the
   input block: lane by traffic cost, speed from the bends ahead against the
   grip they will have (x `ap_skill`), steering as a PD on `px` turned into
@@ -332,6 +332,31 @@ in an `auto` scene while it holds it (steer, pedals, handbrake, boost).
     clamps at 1.0, so no gain mends them): the hero did at -0.9 dBFS, and
     with the other cars' voices (#7) it has 8 clamped. Mend that in the
     game's mix, not the film.
+- **The count** (the score rolling up, and what it sounds like). Three parts:
+  - drive.rhai's "the count" block, just before publish: what the road
+    pays by the metre goes straight into the readout; any other rise in
+    `score` (a close pass, a drift banked, air, the clock's seconds at the
+    goal) waits in `roll_pot` and is counted in at `ROLL_K` of what is left
+    a second, never slower than `ROLL_MIN`. `score` itself is untouched
+    (medals, bests, the save and tour_check never see the pot). Published:
+    `score_shown`, `roll_pot`, `roll_base` (the road's rate, 1 = flat out),
+    `roll_bonus` (points a second leaving the pot). A new `score +=`
+    anywhere is a bonus by itself: nothing to register.
+  - audio.rhai's "the count" block: `snd_roll` (roll.ogg, a counter's drum:
+    volume and pitch from `roll_base` and the pour) and coins (coin_a/b/c,
+    lowest mode D7): about one a second for the road at full speed, a run
+    climbing `COIN_UP` (D minor pentatonic) for a bonus, the first with the
+    bonus itself. `heat = pour / (pour + 2500)` is the one measure of "how
+    much"; hud.rhai computes the same. Coins use their own dice, not
+    `random()`.
+  - hud.rhai: the SCORE readout prints `score_shown`, warms to gold and
+    swells with the heat; ten pips beside the label (the pour meter) and
+    `+N` beside the figures (the pot running down). DRIFT POINTS counts a
+    banked drift in the same way. The levels were set by measurement
+    against the engine, wind and music at a cruise (drum 9 dB under the bed
+    below 120 Hz at speed, level with it in a 1300-point pour; a road coin
+    at the bed's own level in its band, a pour's 6-10 dB over): nobody has
+    tuned them by ear yet.
 - Wheel rotations are quaternions (`q_mul(q_y(steer), q_x(spin))`); euler
   order would roll the wheel about the wrong axis once it is steered.
 - hud.rhai owns pause: `on_draw_ui` is the only callback that runs while paused.

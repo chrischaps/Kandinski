@@ -34,6 +34,19 @@ let last_tick = 100;
 let boost_s = 0.0;
 let traffic_vol = -1.0;
 let TRAFFIC_LEVEL = 0.85;      // the traffic bus against the player's own engine
+// the count (points rolling into the score)
+let id_roll = -1;
+let roll_heat = 0.0;         // 0-1: how hard a bonus is pouring in, smoothed
+let roll_road = 0.0;         // the road's own rate, smoothed (about 1 flat out)
+let coin_acc = 0.0;          // how much of the next coin is owed
+let coin_next = 1.0;         // ...and how much it takes: it varies, so coins never tick like a clock
+let coin_seed = 20261204;    // its own dice: random() is one sequence for every script
+let coin_last = 0;           // the sample last played, never the same twice running
+let coin_run = 0;            // coins in this pour so far: each lands a step further up the scale
+let pour_was = false;
+let COIN_UP = [0, 3, 5, 7, 10, 12];      // semitones over D: the minor pentatonic the music is in
+let COIN_TOP = [7, 12, 10, 12];          // a long pour stays up here
+let COIN_LOW = [-5, -2, 0];              // the road's own coins: A, C, D below
 
 fn on_init() {
     game = get_entity("game");
@@ -44,6 +57,7 @@ fn on_init() {
     id_off = get_entity("snd_offroad");
     id_drive = get_entity("snd_music_drive");
     id_title = get_entity("snd_music_title");
+    id_roll = get_entity("snd_roll");
 }
 
 fn on_update() {
@@ -86,6 +100,44 @@ fn on_update() {
     set_field(id_off, "audio_source", "pitch", 0.7 + 0.7 * sp);
     // the world goes dull for a moment after a crash
     set_audio_lowpass(if gs.crash > 0.0 { 900.0 + 3000.0 * (1.6 - gs.crash) } else { 20000.0 });
+
+    // ── the count: points rolling into the score ────────────────
+    // drive.rhai counts a bonus into the readout over about a second, and
+    // this is what that sounds like. A drum turning under everything (the
+    // loop's detents come faster the more is pouring), and coins: a slow,
+    // quiet few for the road's own points at speed, a run of them climbing
+    // the scale for a bonus, further the bigger it is. It is kept low on
+    // purpose: felt before it is listened to, and missed when it stops.
+    let pour = gs.roll_bonus;                                   // points a second
+    let pouring = pour > 1.0;
+    let heat_t = pour / (pour + 2500.0);                        // a 1000-point bonus opens at a half
+    roll_heat += (heat_t - roll_heat) * min(1.0, dt * (if heat_t > roll_heat { 18.0 } else { 6.0 }));
+    roll_road += (clamp(gs.roll_base, 0.0, 1.3) - roll_road) * min(1.0, dt * 5.0);
+    let road2 = roll_road * roll_road;                          // little until the car is really moving
+    if id_roll >= 0 {
+        set_field(id_roll, "audio_source", "volume", clamp(0.15 * road2 + 0.75 * roll_heat, 0.0, 1.0) * vs);
+        set_field(id_roll, "audio_source", "pitch", 0.80 + 0.20 * roll_road + 0.50 * roll_heat);
+    }
+    if pouring && !pour_was { coin_acc = coin_next; coin_run = 0; }     // the first coin lands with the bonus
+    if !pouring { coin_run = 0; }
+    pour_was = pouring;
+    coin_acc += (1.3 * road2 + 13.0 * heat_t) * dt;                     // coins a second
+    if coin_acc >= coin_next {
+        coin_acc = 0.0;
+        coin_seed = (coin_seed * 1103515245 + 12345) % 2147483648;
+        let r1 = ((coin_seed / 65536) % 1024).to_float() / 1024.0;
+        coin_seed = (coin_seed * 1103515245 + 12345) % 2147483648;
+        let r2 = ((coin_seed / 65536) % 1024).to_float() / 1024.0;
+        coin_next = 0.62 + 0.76 * r1;
+        coin_last = (coin_last + 1 + (r2 * 2.0).to_int()) % 3;
+        let semi = if !pouring { COIN_LOW[(r1 * 3.0).to_int()] }
+            else if coin_run < COIN_UP.len() { COIN_UP[coin_run] }
+            else { COIN_TOP[coin_run % COIN_TOP.len()] };
+        let vol = if pouring { 0.14 + 0.20 * roll_heat } else { 0.10 };
+        let name = if coin_last == 0 { "audio/coin_a.ogg" } else if coin_last == 1 { "audio/coin_b.ogg" } else { "audio/coin_c.ogg" };
+        play_sound(name, vol * (0.85 + 0.3 * r2) * vs, 2.0 ** (semi.to_float() / 12.0));
+        if pouring { coin_run += 1; }
+    }
 
     // ── the radio ───────────────────────────────────────────────
     let want_drive = if mode == "drive" || mode == "countdown" { 0.80 } else if mode == "finish" || mode == "results" { 0.50 } else if mode == "over" { 0.18 } else { 0.0 };
